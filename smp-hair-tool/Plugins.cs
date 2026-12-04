@@ -4,8 +4,9 @@ using System.Text;
 namespace SmpHairTool;
 
 /// <summary>A head part record (HDPT): its model and the models of its extra parts.</summary>
-/// <param name="Flags">The record's DATA flags (0x02 male, 0x04 female).</param>
-internal sealed record HeadPart(string EditorId, string Plugin, uint FormId, string Model, List<string> ExtraParts, byte Flags = 0);
+/// <param name="Flags">The record's DATA flags (0x01 playable, 0x02 male, 0x04 female).</param>
+/// <param name="Type">The record's PNAM type (3 hair, 0 misc, ...); 0xFF when the record has none.</param>
+internal sealed record HeadPart(string EditorId, string Plugin, uint FormId, string Model, List<string> ExtraParts, byte Flags = 0, byte Type = 0xFF);
 
 /// <summary>
 /// Reads HDPT records from the active plugins (read-only) so a hair's extra parts (hairline, braid, ...) can be
@@ -58,6 +59,30 @@ internal static class HeadPartIndex
             }
         }
         return byModel;
+    }
+
+    public const byte HairType = 3;
+
+    /// <summary>
+    /// Models (as in <see cref="Build"/>'s keys) of playable hair head parts, so hair in folders without "hair" in their
+    /// path (HG Hairdos' "4uplod-M", FreeCC's "FreeCCHighPoly") is scanned too. Their extra parts follow via the record.
+    /// </summary>
+    public static HashSet<string> HairModels(Dictionary<string, HeadPart> parts) =>
+        parts.Values.Where(p => p.Type == HairType && (p.Flags & 0x01) != 0).Select(p => p.Model)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// <see cref="HairModels"/> plus the extra parts of those hairs (hairlines and the like). BSA extraction needs both:
+    /// the extra part's own path often has no "hair" in it either, and the converter reads it from the extracted mesh.
+    /// </summary>
+    public static HashSet<string> WithExtraParts(Dictionary<string, HeadPart> parts)
+    {
+        var models = HairModels(parts);
+        foreach (var p in parts.Values)
+            if (p.Type == HairType && (p.Flags & 0x01) != 0)
+                foreach (var extra in p.ExtraParts)
+                    if (extra.Length > 0) models.Add(extra);
+        return models;
     }
 
     public static string Norm(string model)
@@ -144,7 +169,7 @@ internal static class HeadPartIndex
     private static HeadPart ParseHdpt(byte[] d, uint formId, string plugin)
     {
         string edid = "", model = "";
-        byte flags = 0;
+        byte flags = 0, type = 0xFF;
         var extras = new List<string>();
         int i = 0;
         uint bigSize = 0;
@@ -160,11 +185,12 @@ internal static class HeadPartIndex
                 case "EDID": edid = ZString(d, i, sz); break;
                 case "MODL": model = ZString(d, i, sz); break;
                 case "DATA": if (sz > 0) flags = d[i]; break;
+                case "PNAM": if (sz > 0) type = d[i]; break;
                 case "HNAM": extras.Add(BitConverter.ToUInt32(d, i).ToString()); break;
             }
             i += sz;
         }
-        return new HeadPart(edid, plugin, formId, model, extras, flags);
+        return new HeadPart(edid, plugin, formId, model, extras, flags, type);
     }
 
     private static string ZString(byte[] d, int i, int sz) =>
