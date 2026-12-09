@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<SliderGroups>
+  <Group name="HIMBO">
+    <Member name="SMP Hair Auto - Collision 1 (HIMBO)" />
+    <Member name="SMP Hair Auto - Collision 2 (HIMBO)" />
+    <Member name="SMP Hair Auto - Collision 3 (HIMBO)" />
+    <Member name="SMP Hair Auto - Collision 4 (HIMBO)" />
+  </Group>
+  <Group name="SMP Hair Auto - Collisions (HIMBO)">
+    <Member name="SMP Hair Auto - Collision 1 (HIMBO)" />
+    <Member name="SMP Hair Auto - Collision 2 (HIMBO)" />
+    <Member name="SMP Hair Auto - Collision 3 (HIMBO)" />
+    <Member name="SMP Hair Auto - Collision 4 (HIMBO)" />
+  </Group>
+</SliderGroups>

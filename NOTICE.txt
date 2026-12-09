@@ -1,4 +1,4 @@
-SMP Hair Auto 1.1.0
+SMP Hair Auto 1.4.0
 Copyright (C) 2026 traugdor
 
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
@@ -12,10 +12,15 @@ Credits and third-party components
 ----------------------------------
 - nifly, by ousnius (https://github.com/ousnius/nifly): NIF reading and writing. GNU GPL v3.
 - NiflySharp / niflyswig, by Steve Townsend (https://github.com/SteveTownsend/niflyswig): .NET bindings for nifly. GNU GPL v3.
-- The body collision shapes in BodySlide\ (slider sets, slider groups and shape data under "SMP Hair Auto" names and
-  folders) are derived from KS Hairdos SMP's collision bodies. They are included with the permission of their author,
+- The female body collision shapes in BodySlide\ (the CBBE, BHUNP and TBD slider sets, slider groups and shape data
+  under "SMP Hair Auto" names and folders) are derived from KS Hairdos SMP's collision bodies. They are included with the permission of their author,
   ousnius (granted 30 November 2026), on the condition that no file conflicts with KS Hairdos SMP; they therefore use their
   own names and folders and never KS's paths. They are not covered by the GPL grant above beyond what that permission allows.
+- The male body collision shapes in BodySlide\ (the HIMBO slider set, slider group and shape data) are derived from the
+  HIMBO V5 body and its BodySlide sliders (https://www.nexusmods.com/skyrimspecialedition/mods/46311). They are included
+  with the permission of HIMBO's author, Kreiste (granted 8 December 2026). They are not covered by the GPL grant above
+  beyond what that permission allows.
+- UBE support uses the hair colliders the user builds from their own UBE installation. No UBE file is included.
 - FSMP / hdtSMP64 (SKSE plugin) does the physics in game; this tool only writes its XML files.
 - KS Hairdos and KS Hairdos SMP hair assets are NOT included and must not be redistributed. This tool ships no hair: it
   converts, on the user's own PC, the hairs the user has installed.

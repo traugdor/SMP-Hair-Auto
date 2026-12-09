@@ -98,6 +98,8 @@ internal static class HairPlugin
             foreach (var s in rec.Subs.Where(s => FormIdSubs.Contains(s.Type) && s.Data.Length == 4))
                 needed.Add(file.Owner(s.U32));
         }
+        var ube = Ube.PluginLists(src, colliders);
+        if (ube != null) needed.UnionWith(ube.Masters);
         // Wigs (the optional NPC wig output): the races of their wearers need to be masters of the plugin too.
         var wigs = Wigs.Load(outMod);
         foreach (var w in wigs) foreach (var r in w.Races) needed.Add(Wigs.Parse(r).Plugin);
@@ -149,7 +151,8 @@ internal static class HairPlugin
         var maleIds = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         // Record IDs are kept between builds (a save remembers them): a record gets the ID it had last time, a new one the next free ID.
         var ids = IdMap.Load(outMod);
-        EspRecord Collider(uint id, string name, string mesh, byte flags) => new()
+        if (ube != null) records.AddRange(ube.Records(masters, self, ids, ""));
+        EspRecord Collider(uint id, string name, string mesh, byte flags, uint? races = null) => new()
         {
             Type = "HDPT", FormId = id,
             Subs =
@@ -160,22 +163,23 @@ internal static class HairPlugin
                 new("MODL", EspWriter.Z(mesh)),
                 new("DATA", [flags]),
                 new("PNAM", BitConverter.GetBytes(0u)), // Misc
-                new("RNAM", BitConverter.GetBytes(skyrim | AllRacesMinusBeast)),
+                new("RNAM", BitConverter.GetBytes(races ?? skyrim | AllRacesMinusBeast)),
             ],
         };
         // Female head parts, flagged like KS's VirtualHead (playable, female, extra part).
-        foreach (var c in colliders)
+        foreach (var c in colliders.Where(c => !c.MaleOnly))
         {
             uint id = self | ids.Get($"HDPT|female|{c.MeshRel}");
             colliderIds[c.MeshRel] = id;
-            records.Add(Collider(id, c.Declaration.Shape, c.MeshRel, Playable | Female | ExtraPart));
+            records.Add(Collider(id, c.Declaration.Shape, c.MeshRel, Playable | Female | ExtraPart, ube?.RacesOf(c, skyrim | AllRacesMinusBeast)));
         }
         // Colliders for both sexes get a male head part on the same NIF too (after the female ones, so earlier IDs stay).
         foreach (var c in colliders.Where(c => !c.FemaleOnly))
         {
             uint id = self | ids.Get($"HDPT|male|{c.MeshRel}");
             maleIds[c.MeshRel] = id;
-            records.Add(Collider(id, ColliderBuilder.MaleShape(c.Declaration.Shape), c.MeshRel, Playable | Male | ExtraPart));
+            if (c.MaleOnly) colliderIds[c.MeshRel] = id; // its only head part, under its own name
+            records.Add(Collider(id, c.MaleOnly ? c.Declaration.Shape : ColliderBuilder.MaleShape(c.Declaration.Shape), c.MeshRel, Playable | Male | ExtraPart));
         }
 
         // Wigs: one armor (slots 31 + 41) per wig, with one armor addon per converted mesh, and one outfit per outfit its NPCs wear: that
@@ -222,7 +226,7 @@ internal static class HairPlugin
             at = at < 0 ? subs.Count : at + 1;
             var existing = subs.Where(s => s.Type == "HNAM").Select(s => s.U32).ToHashSet();
             // The hair's own sex picks the collider head parts: female ones on female hair, male ones on male hair, both on
-            // unisex hair (a hair flagged neither way counts as female). Female-only colliders (the body) stay as they were.
+            // unisex hair (a hair flagged neither way counts as female). Body colliders are one head part each, for their own sex.
             var data = rec.Subs.FirstOrDefault(s => s.Type == "DATA");
             byte sex = data is { Data.Length: > 0 } ? data.Data[0] : (byte)0;
             var mine = ExtrasFor(sex, wanted[HeadPartIndex.Norm(rec.Model!)]).Select(e => e.Male ? maleIds[e.Collider.MeshRel] : colliderIds[e.Collider.MeshRel]).Distinct();
@@ -247,7 +251,7 @@ internal static class HairPlugin
 
     /// <summary>
     /// The collider head parts a hair record with the given sex flags (DATA byte) gets, in order: female (or unknown) hair the female
-    /// part, male hair the male part, unisex hair both; a female-only collider (the body) always its single part.
+    /// part, male hair the male part, unisex hair both; a female-only collider (the female body) always its single part, a male-only one (the male body) only on male or unisex hair.
     /// </summary>
     public static List<(ColliderBuilder.ColliderNif Collider, bool Male)> ExtrasFor(byte sex, IEnumerable<ColliderBuilder.ColliderNif> colliders)
     {
@@ -256,6 +260,7 @@ internal static class HairPlugin
         foreach (var c in colliders)
         {
             if (c.FemaleOnly) { r.Add((c, false)); continue; }
+            if (c.MaleOnly) { if (male) r.Add((c, false)); continue; }
             if (female) r.Add((c, false));
             if (male) r.Add((c, true));
         }

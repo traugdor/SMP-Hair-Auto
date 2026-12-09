@@ -13,9 +13,10 @@ output/
 scratch/
 bsa-cache/
 
-# game assets: only the 12 BodySlide collider shapes under BodySlide/ShapeData/SMP Hair Auto are allowed
+# game assets: only the BodySlide collider shapes under BodySlide/ShapeData/SMP Hair Auto are allowed
 *.nif
 !BodySlide/ShapeData/SMP Hair Auto/*/VirtualHairCollision_*.nif
+!BodySlide/ShapeData/SMP Hair Auto/HIMBO/VirtualHairCollisionMale_*.nif
 *.esp
 *.esm
 *.esl

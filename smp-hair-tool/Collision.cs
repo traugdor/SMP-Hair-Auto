@@ -11,7 +11,8 @@ namespace SmpHairTool;
 /// unchanged into every output mod: sets "SMP Hair Auto - Collision N (body)", shape data
 /// "ShapeData\SMP Hair Auto\&lt;body&gt;", output "meshes\SMP Hair Auto\Collision". In order: the user's BodySlide-built
 /// VirtualHairCollision_N.nif from any enabled mod; else the unbuilt CBBE reference from the shipped shape data (with a
-/// note to build the set); else a body collider generated from the body mesh.
+/// note to build the set); else a body collider generated from the body mesh. Male hair has its own set the same way
+/// (VirtualHairCollisionMale_N, unbuilt HIMBO reference).
 /// The head collider is always generated (an ellipsoid fitted to the head mesh).
 /// </summary>
 internal sealed class CollisionSetup
@@ -52,9 +53,27 @@ internal sealed class CollisionSetup
         }
 
         cs.CopyBodySlideProject(bundle, outMod);
+        cs.AddBuiltBody(src, outMod, "VirtualHairCollision", "CBBE", male: false);
+        // Neither built nor shipped: the collider generated from the female body mesh.
+        if (!cs.Colliders.Any(c => c.Level > 0))
+        {
+            cs.Notes.Add("No body collider from the BodySlide set: using one generated from the body mesh.");
+            WithGeneratedBody(cs, generated, outMod);
+        }
+        cs.AddBuiltBody(src, outMod, "VirtualHairCollisionMale", "HIMBO", male: true);
+        cs.AddUbeBody(src, outMod);
+        return cs;
+    }
+
+    /// <summary>
+    /// Body colliders of one sex: the user's BodySlide-built file from any enabled mod, else the unbuilt reference shipped
+    /// for <paramref name="body"/>.
+    /// </summary>
+    private void AddBuiltBody(ModSource src, string outMod, string prefix, string body, bool male)
+    {
         foreach (int level in new[] { 1, 2 })
         {
-            string file = $"VirtualHairCollision_{level}.nif";
+            string file = $"{prefix}_{level}.nif";
             string rel = Path.Combine(OutputDir, file);
             string dest = Path.Combine(outMod, "meshes", rel);
             // 1. Built from our BodySlide set (e.g. into a BodySlide output mod): use that, copy nothing.
@@ -62,25 +81,44 @@ internal sealed class CollisionSetup
             if (ours != null)
             {
                 if (File.Exists(dest)) File.Delete(dest);
-                cs.Colliders.Add(Describe(ours, rel, level));
+                Colliders.Add(Describe(ours, rel, level, male));
                 continue;
             }
-            // 2. Not built yet: the unbuilt CBBE reference from the bundled shape data, until the user builds the set.
-            var reference = Path.Combine(outMod, @"CalienteTools\BodySlide\ShapeData", ShapeDataDir, "CBBE", file);
+            // 2. Not built yet: the unbuilt reference from the bundled shape data, until the user builds the set.
+            var reference = Path.Combine(outMod, @"CalienteTools\BodySlide\ShapeData", ShapeDataDir, body, file);
             if (!File.Exists(reference)) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             File.Copy(reference, dest, overwrite: true);
-            cs.Written.Add(dest);
-            cs.Notes.Add($"{file}: not built in BodySlide yet; using the unbuilt CBBE reference. Build the 'SMP Hair Auto - Collisions' group in BodySlide to fit your body.");
-            cs.Colliders.Add(Describe(dest, rel, level));
+            Written.Add(dest);
+            Notes.Add($"{file}: not built in BodySlide yet; using the unbuilt {body} reference. Build the 'SMP Hair Auto - Collisions ({body})' group in BodySlide to fit your body.");
+            Colliders.Add(Describe(dest, rel, level, male));
         }
-        // 3. Neither: the collider generated from the body mesh.
-        if (!cs.Colliders.Any(c => c.Level > 0))
+    }
+
+    /// <summary>UBE races' body colliders, from the user's own build of the hair colliders UBE ships (see <see cref="Ube"/>).</summary>
+    private void AddUbeBody(ModSource src, string outMod)
+    {
+        bool races = Ube.Load(src).Ube.Count > 0;
+        foreach (int level in new[] { 1, 2 })
         {
-            cs.Notes.Add("No body collider from the BodySlide set: using one generated from the body mesh.");
-            return WithGeneratedBody(cs, generated, outMod);
+            string name = $"VirtualHairCollisionUBE_{level}";
+            string rel = Path.Combine(OutputDir, name + ".nif");
+            string dest = Path.Combine(outMod, "meshes", rel);
+            string? built = races ? Ube.Built(src, level) : null;
+            if (built == null)
+            {
+                if (File.Exists(dest)) File.Delete(dest);
+                if (races) Notes.Add($"UBE: no built UBE hair collider of level {level} found; UBE characters use the ordinary female collider. Build UBE's KS Hairdos SMP collision {level} set in BodySlide.");
+                continue;
+            }
+            // A copy under our own name: other bodies' builds overwrite the file at KS's path.
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(built, dest, overwrite: true);
+            Written.Add(dest);
+            var c = Describe(dest, rel, level, male: false);
+            Colliders.Add(c with { Declaration = c.Declaration with { Shape = "SMPA_" + name }, Ube = true });
+            Notes.Add($"UBE: level {level} collider taken from {built}");
         }
-        return cs;
     }
 
     /// <summary>The BodySlide folder shipped with the tool (SliderSets, SliderGroups, ShapeData\SMP Hair Auto), or null.</summary>
@@ -97,13 +135,13 @@ internal sealed class CollisionSetup
         return cs;
     }
 
-    private static ColliderBuilder.ColliderNif Describe(string file, string rel, int level)
+    private static ColliderBuilder.ColliderNif Describe(string file, string rel, int level, bool male)
     {
         using var nif = Nif.Load(file);
         using var shapes = nif.GetShapes();
         var s = shapes[0];
         // The declaration name is the collider head part's editor ID: that is the name FSMP sees in game.
-        var c = new ColliderBuilder.ColliderNif(new EmbeddedCollider("SMPA_" + s.name.get(), BodyTag, 1.0f, 0.01f), rel, FemaleOnly: true, Nif.BoneNames(nif, s), level, file);
+        var c = new ColliderBuilder.ColliderNif(new EmbeddedCollider("SMPA_" + s.name.get(), BodyTag, 1.0f, 0.01f), rel, FemaleOnly: !male, Nif.BoneNames(nif, s), level, file, MaleOnly: male);
         foreach (var x in shapes) x.Dispose();
         return c;
     }
@@ -328,12 +366,12 @@ internal sealed class CollisionSetup
         return 0.15f;
     }
 
-    /// <summary>Head collider plus one body collider: level 1 (torso, shoulders) for short hair, level 2 (+arms, pelvis, thighs) otherwise.</summary>
+    /// <summary>Head collider plus one body collider per sex: level 1 (torso, shoulders) for short hair, level 2 (+arms, pelvis, thighs) otherwise.</summary>
     public List<ColliderBuilder.ColliderNif> For(float longestHang)
     {
         int level = longestHang <= ShortHairHang ? 1 : 2;
-        var body = Colliders.Where(c => c.Level > 0).OrderBy(c => Math.Abs(c.Level - level)).FirstOrDefault();
-        return Colliders.Where(c => c.Level == 0).Concat(body != null ? [body] : []).ToList();
+        var bodies = Colliders.Where(c => c.Level > 0).GroupBy(c => (c.MaleOnly, c.Ube)).Select(g => g.OrderBy(c => Math.Abs(c.Level - level)).First());
+        return Colliders.Where(c => c.Level == 0).Concat(bodies).ToList();
     }
 
     /// <summary>Copies the bundled slider sets, groups and shape data into the output mod, unchanged.</summary>

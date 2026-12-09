@@ -307,7 +307,11 @@ internal sealed class ColliderBuilder : IDisposable
     public const string ColliderDir = @"SMP Hair Auto\Colliders";
 
     /// <param name="Level">0 = head; 1..4 = body coverage (KS levels: 1 torso+shoulders, 2 +arms/pelvis/thighs, 4 full body).</param>
-    public sealed record ColliderNif(EmbeddedCollider Declaration, string MeshRel, bool FemaleOnly, List<string> Bones, int Level = 0, string? File = null);
+    public sealed record ColliderNif(EmbeddedCollider Declaration, string MeshRel, bool FemaleOnly, List<string> Bones, int Level = 0, string? File = null, bool MaleOnly = false, bool Ube = false)
+    {
+        /// <summary>A collider made for one sex only goes on that sex; the head collider fits both.</summary>
+        public bool Fits(bool female) => female ? !MaleOnly : !FemaleOnly;
+    }
 
     /// <summary>
     /// Writes each collider as its own single-shape NIF. Head parts attach exactly one shape per NIF, so the

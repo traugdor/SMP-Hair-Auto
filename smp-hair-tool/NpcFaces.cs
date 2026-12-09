@@ -56,7 +56,7 @@ internal static class NpcFaces
 
     private sealed record Hdpt((string, uint) Key, string Edid, string Model, uint Type, byte Sex, string From, List<(string, uint)> Extras);
     private sealed record Npc((string, uint) Key, string Origin, string Edid, string Name, List<(string, uint)> Parts, bool TraitsFromTemplate, string? Template,
-                             (string, uint)? Race, (string, uint)? TemplateKey);
+                             (string, uint)? Race, (string, uint)? TemplateKey, bool Female);
     private sealed record Stage(Npc Npc, string StagedNif, string StagedXml, string RelNif, string RelXml, List<(string, uint)> WornHairs, NpcFaceEntry Entry);
 
     public sealed record ManifestFace(string Origin, string Id, string Nif, string Xml, List<string> Hairs);
@@ -142,7 +142,8 @@ internal static class NpcFaces
                     var rnam = r.Subs.FirstOrDefault(s => s.Type == "RNAM" && s.Data.Length == 4);
                     npcs[key] = new Npc(key, f.Owner(r.FormId), r.EditorId ?? "", full, parts, traits, traits ? f.Owner(tplt!.U32) + ":" + (tplt.U32 & 0xFFFFFF).ToString("X6") : null,
                         rnam == null ? null : (f.Owner(rnam.U32), rnam.U32 & 0xFFFFFF),
-                        traits ? (f.Owner(tplt!.U32).ToLowerInvariant(), tplt.U32 & 0xFFFFFF) : null);
+                        traits ? (f.Owner(tplt!.U32).ToLowerInvariant(), tplt.U32 & 0xFFFFFF) : null,
+                        acbs is { Data.Length: >= 4 } && (acbs.Data[0] & 1) != 0);
                 }
             }
         }
@@ -248,7 +249,7 @@ internal static class NpcFaces
                 if (withCollider.Count == 1)
                 {
                     var h = hdpt[withCollider[0]];
-                    foreach (var (c, male) in HairPlugin.ExtrasFor(h.Sex, Wanted(withCollider[0])))
+                    foreach (var (c, male) in HairPlugin.ExtrasFor(h.Sex, Ube.ForNpc(Wanted(withCollider[0]), npc.Female, npc.Race is { } nr && Ube.Load(src).Ube.Contains((nr.Item1.ToLowerInvariant(), nr.Item2)))))
                     {
                         string shape = male ? ColliderBuilder.MaleShape(c.Declaration.Shape) : c.Declaration.Shape;
                         bool isHead = c.Declaration.Tag == CollisionSetup.HeadTag || c.Declaration.Shape.Contains("HeadCollider", StringComparison.Ordinal);

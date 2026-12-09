@@ -36,7 +36,7 @@ internal sealed class BakedManifest
 internal sealed class BakedWorld
 {
     public sealed record Hd((string, uint) Key, string Edid, string Model, uint Type, byte Sex, string From);
-    public sealed record Np((string, uint) Key, string Origin, string Edid, string Name, List<(string, uint)> Parts, bool Templ, string? Template);
+    public sealed record Np((string, uint) Key, string Origin, string Edid, string Name, List<(string, uint)> Parts, bool Templ, string? Template, bool Female, (string, uint)? Race);
 
     public Dictionary<(string, uint), Hd> Hdpt { get; } = [];
     public Dictionary<(string, uint), Np> Npcs { get; } = [];
@@ -71,7 +71,9 @@ internal sealed class BakedWorld
                     bool traits = tplt is { Data.Length: >= 4 } && acbs is { Data.Length: >= 20 } && (BitConverter.ToUInt16(acbs.Data, 18) & 1) != 0 && tplt.U32 != 0;
                     var fn = r.Subs.FirstOrDefault(s => s.Type == "FULL");
                     string full = fn is { Data.Length: > 4 } && fn.Data.All(c => c is 0 or >= 32 and < 127) ? fn.Text : "";
-                    w.Npcs[key] = new Np(key, f.Owner(r.FormId), r.EditorId ?? "", full, parts, traits, traits ? f.Owner(tplt!.U32) + ":" + (tplt.U32 & 0xFFFFFF).ToString("X6") : null);
+                    w.Npcs[key] = new Np(key, f.Owner(r.FormId), r.EditorId ?? "", full, parts, traits, traits ? f.Owner(tplt!.U32) + ":" + (tplt.U32 & 0xFFFFFF).ToString("X6") : null,
+                        acbs is { Data.Length: >= 4 } && (acbs.Data[0] & 1) != 0,
+                        r.Subs.FirstOrDefault(s => s.Type == "RNAM" && s.Data.Length == 4) is { } race ? (f.Owner(race.U32).ToLowerInvariant(), race.U32 & 0xFFFFFF) : null);
                 }
             }
         }
@@ -435,7 +437,7 @@ internal static class BakedHairs
                 if (mainT.D != null)
                 {
                     mainColliders = colliderSet[mainT.D.Hair.Key];
-                    foreach (var (c, male) in HairPlugin.ExtrasFor(mainT.D.Hair.Sex, mainColliders.Select(m => byMesh[m])))
+                    foreach (var (c, male) in HairPlugin.ExtrasFor(mainT.D.Hair.Sex, Ube.ForNpc(mainColliders.Select(m => byMesh[m]), npc.Female, npc.Race is { } nr && Ube.Load(src).Ube.Contains(nr))))
                     {
                         string shape = male ? ColliderBuilder.MaleShape(c.Declaration.Shape) : c.Declaration.Shape;
                         bool isHead = c.Declaration.Tag == CollisionSetup.HeadTag || c.Declaration.Shape.Contains("HeadCollider", StringComparison.Ordinal);
@@ -580,6 +582,9 @@ internal static class BakedPlugin
             needed.Add(file.Owner(rec.FormId));
             foreach (var s in rec.Subs.Where(s => FormIdSubs.Contains(s.Type) && s.Data.Length == 4)) needed.Add(file.Owner(s.U32));
         }
+        var colliders = targets.SelectMany(kv => kv.Value).DistinctBy(c => c.MeshRel).OrderBy(c => c.Level).ThenBy(c => c.MeshRel).ToList();
+        var ube = Ube.PluginLists(src, colliders);
+        if (ube != null) needed.UnionWith(ube.Masters);
         var loadIndex = HairPlugin.Implicit.Concat(order).Select((n, i) => (n, i)).GroupBy(x => x.n, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First().i, StringComparer.OrdinalIgnoreCase);
         var masters = needed.OrderBy(m => loadIndex.GetValueOrDefault(m, int.MaxValue)).ThenBy(m => m, StringComparer.OrdinalIgnoreCase).ToList();
         uint Remap(EspFile file, uint id) => ((uint)masters.FindIndex(m => m.Equals(file.Owner(id), StringComparison.OrdinalIgnoreCase)) << 24) | (id & 0xFFFFFF);
@@ -590,27 +595,28 @@ internal static class BakedPlugin
         var records = new List<EspRecord>();
         var colliderIds = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         var maleIds = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-        EspRecord Collider(uint id, string name, string mesh, byte flags) => new()
+        if (ube != null) records.AddRange(ube.Records(masters, self, ids, "BAKED|"));
+        EspRecord Collider(uint id, string name, string mesh, byte flags, uint? races = null) => new()
         {
             Type = "HDPT", FormId = id,
             Subs =
             [
                 new("EDID", EspWriter.Z(name)), new("FULL", EspWriter.Z(name)), new("MODL", EspWriter.Z(mesh)), new("DATA", [flags]),
-                new("PNAM", BitConverter.GetBytes(0u)), new("RNAM", BitConverter.GetBytes(skyrim | AllRacesMinusBeast)),
+                new("PNAM", BitConverter.GetBytes(0u)), new("RNAM", BitConverter.GetBytes(races ?? skyrim | AllRacesMinusBeast)),
             ],
         };
-        var colliders = targets.SelectMany(kv => kv.Value).DistinctBy(c => c.MeshRel).OrderBy(c => c.Level).ThenBy(c => c.MeshRel).ToList();
-        foreach (var c in colliders)
+        foreach (var c in colliders.Where(c => !c.MaleOnly))
         {
             uint id = self | ids.Get($"BAKED|HDPT|female|{c.MeshRel}");
             colliderIds[c.MeshRel] = id;
-            records.Add(Collider(id, c.Declaration.Shape, c.MeshRel, Playable | Female | ExtraPart));
+            records.Add(Collider(id, c.Declaration.Shape, c.MeshRel, Playable | Female | ExtraPart, ube?.RacesOf(c, skyrim | AllRacesMinusBeast)));
         }
         foreach (var c in colliders.Where(c => !c.FemaleOnly))
         {
             uint id = self | ids.Get($"BAKED|HDPT|male|{c.MeshRel}");
             maleIds[c.MeshRel] = id;
-            records.Add(Collider(id, ColliderBuilder.MaleShape(c.Declaration.Shape), c.MeshRel, Playable | Male | ExtraPart));
+            if (c.MaleOnly) colliderIds[c.MeshRel] = id; // its only head part, under its own name
+            records.Add(Collider(id, c.MaleOnly ? c.Declaration.Shape : ColliderBuilder.MaleShape(c.Declaration.Shape), c.MeshRel, Playable | Male | ExtraPart));
         }
 
         var overridden = new List<string>();

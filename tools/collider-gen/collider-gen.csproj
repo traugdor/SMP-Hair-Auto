@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="niflysharp" Version="2.0.4" />
+    <Compile Include="..\..\smp-hair-tool\Nif.cs" Link="Nif.cs" />
+    <Compile Include="..\..\smp-hair-tool\SkinWriter.cs" Link="SkinWriter.cs" />
+  </ItemGroup>
+
+</Project>

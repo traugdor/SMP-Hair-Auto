@@ -164,12 +164,13 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 var hairShapes = ShapesOf(part, rig);
                 if (!shared) hairShapes = hairShapes.Concat(sharing.SelectMany(o => ShapesOf(o.Part, o.Rig))).Distinct().ToList();
                 // Colliders are separate head parts (added by the plugin); the XML refers to their shapes by name.
-                var colliders = collision?.For(mainRig.Chains.Select(ch => ch.Length).DefaultIfEmpty(0).Max());
                 var cols = new List<EmbeddedCollider>();
                 // The hair's sex decides which head part of a both-sexes collider the plugin attaches (see HairPlugin):
                 // female (or unknown) hair the female one, male hair the male one, unisex hair both.
                 byte sex = HeadPartIndex.Sexes.GetValueOrDefault(HeadPartIndex.Norm(target.MeshPath));
                 bool isMale = (sex & 0x02) != 0, isFemale = (sex & 0x04) != 0 || !isMale;
+                var colliders = collision?.For(mainRig.Chains.Select(ch => ch.Length).DefaultIfEmpty(0).Max())
+                    .Where(c => (isFemale && c.Fits(female: true)) || (isMale && c.Fits(female: false))).ToList();
                 foreach (var c in colliders ?? [])
                 {
                     if (collision == null) { cols.Add(c.Declaration); continue; }
@@ -179,8 +180,9 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                     // weight cleared instead); body colliders: up to their default margin, lower where moving hair rests close to them.
                     float m = c.Level == 0 || g.Length == 0 ? c.Declaration.Margin : collision.FitMargin(c, g, pw, out why, 1.0f);
                     if (g.Length > 0 && c.Level != 0) res.Notes!.Add($"{Path.GetFileName(part.MeshRel)}: {c.Declaration.Shape} margin {m} ({why})");
-                    if (c.FemaleOnly || isFemale) cols.Add(c.Declaration with { Margin = m });
-                    if (!c.FemaleOnly && isMale) cols.Add(c.Declaration with { Shape = ColliderBuilder.MaleShape(c.Declaration.Shape), Margin = m });
+                    bool oneSex = c.FemaleOnly || c.MaleOnly;
+                    if (oneSex || isFemale) cols.Add(c.Declaration with { Margin = m });
+                    if (!oneSex && isMale) cols.Add(c.Declaration with { Shape = ColliderBuilder.MaleShape(c.Declaration.Shape), Margin = m });
                 }
                 Nif.Save(nif, paths.Nif + Partial);
                 pending.Add(paths.Nif);

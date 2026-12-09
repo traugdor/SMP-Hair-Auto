@@ -8,6 +8,15 @@ no Creation Kit needed.
 
 User documentation: [docs/README-user.txt](docs/README-user.txt) (the README shipped with the release).
 
+## HIMBO and UBE (new, untested)
+
+- **HIMBO:** male hair collides with a male body collider. Convert, build the BodySlide group
+  "SMP Hair Auto - Collisions (HIMBO)", then convert again.
+- **UBE:** build UBE's own "KS Hairdos SMP - Collision 1" and "2 (UBE 2.0)" sets in BodySlide, then convert. No UBE file is
+  included.
+
+Details, and what to attach when reporting a problem, are in the [user README](docs/README-user.txt).
+
 ## Projects
 
 | Folder | What |
@@ -15,7 +24,8 @@ User documentation: [docs/README-user.txt](docs/README-user.txt) (the README shi
 | `smp-hair-tool/` | The converter (console): scan, convert, inspect. .NET 10. |
 | `gui/` | `SMPHairAuto.exe`, the WPF window that drives the converter. |
 | `smp-hair-tool.Tests/` | xUnit tests. The `HairCheckTests` need local fixtures (`test-fixtures/inspect-old`, converted KS meshes that are never committed) and are reported as skipped without them. |
-| `BodySlide/` | The body-collider set (slider sets, groups, shape data), derived from KS Hairdos SMP's collision bodies, included with ousnius's permission under its own names. |
+| `BodySlide/` | The body-collider set (slider sets, groups, shape data), female shapes derived from KS Hairdos SMP's collision bodies, included with ousnius's permission under its own names; male shapes derived from the HIMBO body, included with Kreiste's permission (see [NOTICE.txt](NOTICE.txt)). |
+| `tools/collider-gen/` | Makes a collider set for a body from its BodySlide set (used for HIMBO). |
 | `tools/check-release.ps1` | Fails when a folder, .zip or .7z contains anything that must not be distributed (hair NIFs, fixtures, reports, build output). |
 
 ## Build
@@ -37,7 +47,7 @@ SMP Hair Auto was built with the help of AI (Claude, by Anthropic). I designed t
 
 I don't need AI to write code, and I have been writing code for years. AI helps me understand what's needed and get it done faster, so more of my time goes to testing and support.
 
-The converter itself is ordinary code. No AI runs inside it. The full source is public on GitHub. It writes only to its own output mod and never changes your other mods, and it redistributes no other mod's assets.
+The converter itself is ordinary code. No AI runs inside it. The full source is public on GitHub. It writes only to its own output mod and never changes your other mods, and apart from the body collider shapes credited in NOTICE.txt it redistributes no other mod's assets.
 
 ## License
 

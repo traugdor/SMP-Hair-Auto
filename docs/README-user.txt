@@ -47,9 +47,37 @@ Mod Organizer 2
      and the plugin is saved every 25 hairs. Scan and Convert again to do the rest.
 6. Back in MO2, refresh (F5). Enable the "SMP Hair Auto" mod (below the hair mods it converted) and tick
    SMP Hair Auto.esp in the Plugins tab.
-7. BodySlide: build the group "SMP Hair Auto - Collisions" for your body preset, into your BodySlide output mod.
+7. BodySlide: build the group "SMP Hair Auto - Collisions" for your body preset, into your BodySlide output mod
+   (CBBE/3BA, BHUNP or TBD for female hair; HIMBO for male hair, see below). Then run Convert again so it uses your build.
 8. In game, re-pick the hair in RaceMenu (or use a new character): saved characters keep the extra parts their hair had.
 9. Optional: press "Inspect and Fix" (see below).
+
+HIMBO colliders for male hair (new, UNTESTED)
+---------------------------------------------
+Male hair, on a male player or male NPC, collides with its own body collider, cut from the HIMBO body (four levels; the
+converter uses 1 and 2).
+1. Convert with "Overwrite existing output" on, so earlier male hairs pick up the male colliders.
+2. In BodySlide, pick your male preset and batch build the group "SMP Hair Auto - Collisions (HIMBO)".
+3. Run Convert again.
+Without a build, male hair uses the unbuilt HIMBO shape, also when you do not use HIMBO.
+
+UBE support (new, UNTESTED)
+---------------------------
+UBE races are meant to get UBE's own hair colliders; other races keep the CBBE / BHUNP / TBD ones. No UBE file is
+included: you build the colliders UBE ships.
+1. Install UBE, with its BodySlide files, as an enabled mod.
+2. In BodySlide, build "KS Hairdos SMP - Collision 1 (UBE 2.0)" and "KS Hairdos SMP - Collision 2 (UBE 2.0)". They
+   build to meshes\KS Hairdo's\HDT. Keep that output in its own mod, so a KS build for another body cannot overwrite it.
+3. Convert with "Overwrite existing output" on. The log says which files the UBE colliders were taken from.
+If there is no UBE build, UBE characters use the ordinary female collider. Not yet confirmed: whether the game keeps
+the two female colliders apart by race on heads it builds itself (the player, NPCs without a patched face).
+
+Reporting a HIMBO or UBE problem
+--------------------------------
+Use the Bugs tab and attach: the latest convert-*.json from the reports folder and any crash-*.txt (see "Files"),
+Documents\My Games\Skyrim Special Edition\SKSE\hdtSMP64.log from a session that shows the problem, the body mod and
+version, the BodySlide set and preset you built, the character's sex and race (player or NPC name), the hair's name,
+and a screenshot or video.
 
 Inspect and Fix
 ---------------
@@ -195,12 +223,15 @@ I don't need AI to write code, and I have been writing code for years. AI helps 
 done faster, so more of my time goes to testing and support.
 
 The converter itself is ordinary code. No AI runs inside it. The full source is public on GitHub. It writes only to its
-own output mod and never changes your other mods, and it redistributes no other mod's assets.
+own output mod and never changes your other mods, and apart from the body collider shapes credited in NOTICE.txt it
+redistributes no other mod's assets.
 
 License and credits
 -------------------
 SMP Hair Auto is free software under the GNU General Public License v3 (LICENSE.txt); source code:
 https://github.com/traugdor/SMP-Hair-Auto . It uses nifly by ousnius and NiflySharp by Steve Townsend (both GPL v3).
-The body collision shapes in BodySlide\ are derived from KS Hairdos SMP's collision bodies and are included with the
-permission of their author, ousnius (30 Nov 2026), under their own names and folders. No KS hair is included. See
-NOTICE.txt.
+The female body collision shapes in BodySlide\ are derived from KS Hairdos SMP's collision bodies and are included with the
+permission of their author, ousnius (30 Nov 2026), under their own names and folders. No KS hair is included. The
+male body collision shapes are derived from the HIMBO body and are included with the permission of its author, Kreiste
+(8 Dec 2026).
+See NOTICE.txt.
