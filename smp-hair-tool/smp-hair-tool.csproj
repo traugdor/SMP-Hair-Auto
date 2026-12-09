@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <Version>1.4.0</Version>
+    <Version>1.4.1</Version>
     <Product>SMP Hair Auto</Product>
     <!-- The .NET 9+ SDK marks the apphost CET-compatible by default; that crashes under MO2 usvfs. -->
     <CETCompat>false</CETCompat>

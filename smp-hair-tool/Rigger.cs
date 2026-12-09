@@ -45,6 +45,8 @@ internal sealed class HairChain
     public float[]? LinkScale { get; init; }
     /// <summary>Root rests on the body: soft contact (more damping).</summary>
     public bool Contact { get; init; }
+    /// <summary>Per-strand (short hair) chain: its links spring back to the rest pose when the hair is converted per chain (see <see cref="ProcXml.Build"/>).</summary>
+    public bool Hold { get; init; }
     public float Scale(int j) => LinkScale != null && j < LinkScale.Length ? LinkScale[j] : 1f;
     public float Length => JointT[^1] + Segment;
 }

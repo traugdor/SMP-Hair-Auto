@@ -23,6 +23,8 @@ internal sealed class RigLine
     public float Segment { get; set; }
     /// <summary>Line this one hangs from (split strand, floating card); null: hangs from the head.</summary>
     public int? ParentLine { get; set; }
+    /// <summary>A rope tied at the gather point of a ponytail (Inspect and Fix's group plan): its vertices take the rope's weights right from the tie, with no fade from the head over the first units.</summary>
+    public bool NoRootBlend { get; set; }
     /// <summary>Arc length on the parent line where this line's root sits.</summary>
     public float ParentArc { get; set; }
     public string Attach { get; set; } = "head";
@@ -117,7 +119,7 @@ internal sealed class RigProposal
     public int BoneCount => Lines.Where(l => l.Live).Sum(l => l.Bones.Length);
 
     /// <summary>The live lines as physics chains. A line that hangs from another is attached to the parent's bone at that depth.</summary>
-    public List<HairChain> Chains()
+    public List<HairChain> Chains(bool hold = false)
     {
         var res = new List<HairChain>();
         foreach (var l in Lines.Where(l => l.Live && l.Bones.Length > 0))
@@ -131,7 +133,7 @@ internal sealed class RigProposal
                 JointT = Enumerable.Range(0, l.Bones.Length).Select(j => j * l.Segment).ToArray(),
                 AttachBone = attach,
                 LinkScale = Enumerable.Range(0, l.Bones.Length).Select(j => l.Scale(j) * (l.Contact ? RigPlanner.ContactLimit : 1f)).ToArray(),
-                Contact = l.Contact,
+                Contact = l.Contact, Hold = hold,
             });
         }
         return res;
@@ -547,6 +549,7 @@ internal static class RigPlanner
             root = LineWeights(lines, parentLive, pp.Arc, false, l.Points[0], depth + 1);
         else root = l.RootWeights != null ? new(l.RootWeights) : new() { [Head] = 1 };
         if (!rigidRoot && l.ParentLine == null) r = 1 - Rigger.Smooth(0, Blend, a); // floating, no parent: root stays on the head
+        if (l.NoRootBlend) r = 0;
         if (n == 0) r = 1;
         foreach (var (b, w) in root) Add(b, w * r);
         foreach (var (b, w) in chain) Add(b, w * (1 - r));

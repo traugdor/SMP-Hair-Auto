@@ -297,7 +297,12 @@ namespace SmpHairTool
                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "?").Split('+')[0];
 
         /// <summary>A report file: the tool and its version, then the results.</summary>
-        private static object Report<T>(IEnumerable<T> results) => new { Tool = "SMP Hair Auto", Version = ToolVersion, Results = results };
+        private static object Report<T>(IEnumerable<T> results) =>
+            new { Tool = "SMP Hair Auto", Version = ToolVersion, Results = results,
+                  FixLog = FixLog.Count == 0 ? null : FixLog.ToList(), GroupLog = HairCheck.GroupLog.Count == 0 ? null : HairCheck.GroupLog.ToList() };
+
+        /// <summary>What Inspect and Fix's group-rope pass did per hair (found / not found / replaced / reverted, and why), written to the inspect report.</summary>
+        private static readonly List<string> FixLog = [];
 
         private static readonly JsonSerializerOptions ProgressJson = new(ReportJson.Options) { WriteIndented = false };
 
@@ -793,6 +798,7 @@ namespace SmpHairTool
             var sw = Stopwatch.StartNew();
             Emit(o, new { Event = "start", Total = 0 });
             Console.WriteLine("Inspect and Fix: inspecting all converted hairs...");
+            LoadHairParts(o);
             var results = HairCheck.Run(outMod, workers, (r, i, n) => Emit(o, new { Event = "inspected", Index = i, Total = n, Hair = r.Nif, r.Severity }));
             static bool FarPiece(HairCheckResult r) => r.Findings.Any(f => f.Check == "4 far piece" && f.Severity == "Problem");
             static bool Embedded(HairCheckResult r) => r.Findings.Any(f => f.Check == "8 embedded rope");
@@ -909,13 +915,138 @@ namespace SmpHairTool
                     results = results.OrderBy(r => HairCheck.Rank(r.Severity)).ThenBy(r => r.Nif, StringComparer.OrdinalIgnoreCase).ToList();
                 }
             }
+            // A mass hanging free from one gathered root (a ponytail) that still has head or spine weight, or the short-hair hold ("9 group
+            // rope"): the hair is planned again with its overlapping parts of the same kind as ONE mesh (one rig, one XML), the gathered
+            // mass becoming a free rope. Only the flagged hairs; each is checked again for that finding and put back if it is still flagged.
+            static bool GroupRope(HairCheckResult r) => r.Findings.Any(f => f.Check == "9 group rope");
+            var groupFlagged = results.Where(GroupRope).ToList();
+            // NIFs of the hairs the group fix confirmed (the hair and all its parts): no later pass may change them.
+            var confirmedNorm = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var refreshedNif = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var bandsBefore = groupFlagged.ToDictionary(r => r.Nif, r => HairCheck.GroupBands.GetValueOrDefault(Path.GetFileName(r.Nif)) ?? "(not measured)", StringComparer.OrdinalIgnoreCase);
+            string BandsNow(HairCheckResult r) => HairCheck.GroupBands.GetValueOrDefault(Path.GetFileName(r.Nif)) ?? "(not measured)";
+            Console.WriteLine($"Inspect and Fix: {groupFlagged.Count} hair(s) flagged for a free-hanging mass that kept head or spine weight.");
+            if (groupFlagged.Count > 0)
+            {
+                Emit(o, new { Event = "phase", Text = $"Free-hanging mass fix and re-check ({groupFlagged.Count} hairs)..." });
+                var src = Source(o);
+                Console.Error.WriteLine($"Scanning {src.Mods.Count} mods for hair...");
+                var report = RunScan(o, src, progress: false);
+                static string GKey(string meshPath) => (meshPath.StartsWith("meshes\\", StringComparison.OrdinalIgnoreCase) ? meshPath[7..] : meshPath).ToLowerInvariant();
+                var byKey = groupFlagged.ToDictionary(r => r.Nif.ToLowerInvariant());
+                // A flagged NIF is converted through the hair it belongs to: the hair itself, or the head part that lists it as an extra part
+                // (Cinderace2 is a part of the Cinderace hair, not a hair of its own in the scan).
+                var hps = src.HeadParts ?? HeadPartIndex.Build(src);
+                static string NormOf(string nif) => HeadPartIndex.Norm(Path.Combine("meshes", nif));
+                var flaggedNorm = byKey.ToDictionary(kv => NormOf(kv.Key), kv => kv.Value);
+                var targetOf = new Dictionary<HairCheckResult, HairNif>();
+                foreach (var n in report.Nifs.Where(n => n.IsCandidate && n.ModEnabled != false))
+                {
+                    if (byKey.TryGetValue(GKey(n.MeshPath), out var own)) targetOf[own] = n;
+                    if (hps.TryGetValue(HeadPartIndex.Norm(n.MeshPath), out var hp))
+                        foreach (var ex in hp.ExtraParts)
+                            if (flaggedNorm.TryGetValue(ex, out var part) && !targetOf.ContainsKey(part)) targetOf[part] = n;
+                }
+                var targets = targetOf.Values.DistinctBy(t => t.FullPath, StringComparer.OrdinalIgnoreCase).ToList();
+                var fixable = targetOf.Keys.ToList();
+                foreach (var r in groupFlagged.Where(r => !targetOf.ContainsKey(r)))
+                    FixLog.Add($"{r.Nif}: not fixed: no hair or head part in the mods lists it (hair not found in the scan, mod disabled, or not a candidate)");
+                Console.WriteLine($"Inspect and Fix: {fixable.Count} of them found in the mods; the others stay as they are.");
+                if (fixable.Count > 0)
+                {
+                    // Every file the conversion replaces (the hair's NIF and XML, its parts and hairline) is kept until the fix is confirmed;
+                    // a file the conversion creates is removed if the fix is put back.
+                    string backup = Path.Combine(Path.GetTempPath(), "smp-hair-auto-group-" + Guid.NewGuid().ToString("N"));
+                    var io = new object();
+                    var copies = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                    var filesOf = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        ProceduralConverter.BeforeCommit = (t, path) =>
+                        {
+                            lock (io)
+                            {
+                                if (!filesOf.TryGetValue(GKey(t.MeshPath), out var list)) filesOf[GKey(t.MeshPath)] = list = [];
+                                list.Add(path);
+                                if (copies.ContainsKey(path)) return;
+                                string? copy = null;
+                                if (File.Exists(path))
+                                {
+                                    copy = Path.Combine(backup, copies.Count.ToString());
+                                    Directory.CreateDirectory(backup);
+                                    File.Copy(path, copy, overwrite: true);
+                                }
+                                copies[path] = copy;
+                            }
+                        };
+                        o.Positional.Clear();
+                        o.Positional.AddRange(targets.Select(t => $"{t.Mod}|{t.MeshPath}"));
+                        o.Convert.Overwrite = true;
+                        ProceduralConverter.GroupPlan = true;
+                        RegionRigger.GatherRopes = true;
+                        int code = Convert(o);
+                        if (code != 0) return code;
+                        Console.WriteLine("Inspect and Fix: checking the fixed hairs...");
+                        Emit(o, new { Event = "phase", Text = "Checking the fixed hairs again..." });
+                        var again = HairCheck.Check(outMod, fixable.Select(r => r.Nif)).ToDictionary(r => r.Nif.ToLowerInvariant());
+                        // The flagged NIFs of one target are one unit: the fix stays only if none of them is flagged again.
+                        foreach (var grp in fixable.GroupBy(r => targetOf[r].FullPath, StringComparer.OrdinalIgnoreCase))
+                        {
+                            var tgt = targetOf[grp.First()];
+                            string tname = Path.GetFileNameWithoutExtension(tgt.MeshPath);
+                            var still = grp.Where(r => !again.TryGetValue(r.Nif.ToLowerInvariant(), out var now) || GroupRope(now)).ToList();
+                            var files = filesOf.GetValueOrDefault(GKey(tgt.MeshPath)) ?? [];
+                            if (still.Count == 0)
+                            {
+                                foreach (var r in grp)
+                                {
+                                    Console.WriteLine($"    fixed {Path.GetFileNameWithoutExtension(r.Nif)}"); results[results.IndexOf(r)] = again[r.Nif.ToLowerInvariant()];
+                                    string hk = HeadPartIndex.Norm(r.Nif);
+                                    confirmedNorm.Add(hk); refreshedNif.Add(r.Nif);
+                                    if (HairCheck.HairParts?.GetValueOrDefault(hk) is { } ps) foreach (var pk in ps) confirmedNorm.Add(pk);
+                                }
+                                FixLog.Add($"{string.Join(", ", grp.Select(r => r.Nif))}: replaced through {tname} ({files.Count} file(s) written or removed); re-check clean over the whole mass (no head/spine weight and no short-hair hold left on it). " +
+                                           "Mass by band (4 units below the gather point: vertices, head/spine, held) before: " + string.Join(" | ", grp.Select(r => bandsBefore.GetValueOrDefault(r.Nif, "?"))) + " after: " + string.Join(" | ", grp.Select(BandsNow)));
+                                continue;
+                            }
+                            string why = string.Join("; ", still.Select(r => again.TryGetValue(r.Nif.ToLowerInvariant(), out var now)
+                                ? $"{Path.GetFileNameWithoutExtension(r.Nif)}: " + string.Join(" ", now.Findings.Where(f => f.Check == "9 group rope").Select(f => f.Detail))
+                                : $"{Path.GetFileNameWithoutExtension(r.Nif)}: could not be checked again"));
+                            Console.WriteLine($"    the fix did not clear {tname}: its first conversion is put back");
+                            foreach (var path in files)
+                            {
+                                if (copies.GetValueOrDefault(path) is { } copy) File.Copy(copy, path, overwrite: true);
+                                else if (File.Exists(path)) File.Delete(path);
+                            }
+                            FixLog.Add($"{string.Join(", ", grp.Select(r => r.Nif))}: reverted ({tname}'s first conversion put back, {files.Count} file(s)); still flagged after the fix: {why}. Mass by band before: " + string.Join(" | ", grp.Select(r => bandsBefore.GetValueOrDefault(r.Nif, "?"))) + " after the fix: " + string.Join(" | ", grp.Select(BandsNow)));
+                        }
+                    }
+                    finally
+                    {
+                        ProceduralConverter.GroupPlan = false; RegionRigger.GatherRopes = false; ProceduralConverter.BeforeCommit = null;
+                        try { Directory.Delete(backup, recursive: true); } catch (IOException) { }
+                    }
+                    // The parts of a confirmed hair were rewritten with it: their entries (inspected before the fix) are measured again.
+                    var stale = results.Where(r => confirmedNorm.Contains(HeadPartIndex.Norm(r.Nif)) && !refreshedNif.Contains(r.Nif)).ToList();
+                    if (stale.Count > 0)
+                        foreach (var c in HairCheck.Check(outMod, stale.Select(r => r.Nif)))
+                        {
+                            int idx = results.FindIndex(x => x.Nif.Equals(c.Nif, StringComparison.OrdinalIgnoreCase));
+                            if (idx >= 0) results[idx] = c;
+                        }
+                    results = results.OrderBy(r => HairCheck.Rank(r.Severity)).ThenBy(r => r.Nif, StringComparer.OrdinalIgnoreCase).ToList();
+                }
+            }
             // The confirmed fixes are remembered (entries of hairs converted again since are dropped).
             foreach (var k in fixedHairs.Keys.Where(k => fixedHairs[k] != Stamp(k)).ToList()) { fixedHairs.Remove(k); listChanged = true; }
             if (listChanged)
                 try { File.WriteAllText(fixedPath, JsonSerializer.Serialize(fixedHairs, ReportJson.Options)); } catch (IOException) { }
             // Short hair with no spring ("5 sag"): its XML links get the spring the converter gives short hair today. Only the
             // flagged hairs change, and each is checked again and put back if the sag is still flagged.
-            var sagging = results.Where(r => r.Findings.Any(f => f.Check == "5 sag")).ToList();
+            // Hairs the group fix confirmed are left alone: the spring would give their free-hanging mass the short-hair hold again.
+            var sagging = results.Where(r => r.Findings.Any(f => f.Check == "5 sag") && !confirmedNorm.Contains(HeadPartIndex.Norm(r.Nif))).ToList();
+            foreach (var r in results.Where(r => r.Findings.Any(f => f.Check == "5 sag") && confirmedNorm.Contains(HeadPartIndex.Norm(r.Nif))))
+                FixLog.Add($"{r.Nif}: sag fix not applied: the hair was confirmed by the free-hanging mass fix");
             Console.WriteLine($"Inspect and Fix: {sagging.Count} short hair(s) flagged for sag.");
             if (sagging.Count > 0) Emit(o, new { Event = "phase", Text = $"Short hair sag fix and re-check ({sagging.Count} hairs)..." });
             if (sagging.Count > 0)
@@ -937,14 +1068,14 @@ namespace SmpHairTool
                     for (int i = 0; i < changed.Count; i++)
                     {
                         var r = changed[i];
-                        if (after.TryGetValue(r.Nif.ToLowerInvariant(), out var now) && !now.Findings.Any(f => f.Check == "5 sag"))
+                        if (after.TryGetValue(r.Nif.ToLowerInvariant(), out var now) && !now.Findings.Any(f => f.Check == "5 sag") && !GroupRope(now))
                         {
                             Console.WriteLine($"    spring added to {Path.GetFileNameWithoutExtension(r.Nif)}");
                             results[results.IndexOf(r)] = now;
                         }
                         else
                         {
-                            Console.WriteLine($"    the spring did not clear {Path.GetFileNameWithoutExtension(r.Nif)}: its XML is put back");
+                            Console.WriteLine($"    the spring did not clear {Path.GetFileNameWithoutExtension(r.Nif)} (or made its free-hanging mass stiff): its XML is put back");
                             File.Copy(Path.Combine(backup, i + ".xml"), HairCheck.XmlOf(Path.Combine(meshes, r.Nif)), overwrite: true);
                         }
                     }
@@ -958,6 +1089,25 @@ namespace SmpHairTool
             return FinishInspect(o, results, sw);
         }
 
+        /// <summary>
+        /// Reads the head-part records (as the converter does) so Inspect judges a hair and its extra parts as one hair. Without the
+        /// mods or the records, every NIF is judged on its own, as before.
+        /// </summary>
+        private static void LoadHairParts(Opts o)
+        {
+            HairCheck.HairParts = null; HairCheck.HairPartsError = null;
+            try
+            {
+                var src = Source(o, withBsa: false);
+                HairCheck.HairParts = HairCheck.PartsOf(src.HeadParts ?? HeadPartIndex.Build(src));
+            }
+            catch (Exception ex)
+            {
+                HairCheck.HairPartsError = $"{ex.GetType().Name}: {ex.Message}";
+                Console.Error.WriteLine($"Inspect: head-part records not available ({ex.Message}); hairs are judged NIF by NIF.");
+            }
+        }
+
         /// <summary>Inspects every converted hair in the output mod (read-only), on all cores.</summary>
         private static int InspectOutput(Opts o)
         {
@@ -965,6 +1115,7 @@ namespace SmpHairTool
             int workers = Math.Max(1, o.Workers ?? Environment.ProcessorCount);
             var sw = Stopwatch.StartNew();
             Emit(o, new { Event = "start", Total = 0 });
+            LoadHairParts(o);
             var results = HairCheck.Run(outMod, workers, (r, i, n) =>
             {
                 Emit(o, new { Event = "inspected", Index = i, Total = n, Hair = r.Nif, r.Severity });

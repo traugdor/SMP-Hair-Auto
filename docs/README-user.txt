@@ -1,4 +1,4 @@
-SMP Hair Auto 1.4.0
+SMP Hair Auto 1.4.1
 ===================
 
 Adds SMP physics (FSMP / hdtSMP64) to every non-SMP hair you have installed, on your own PC. It reads your mods (never

@@ -124,12 +124,24 @@ internal static class RegionRigger
     /// get no rope: the cards are one sheet and one chain is rebuilt from all of them.</summary>
     public static Dictionary<string, HashSet<string>> MergeRopes = new();
 
+    /// <summary>Set only by Inspect and Fix's group-rope fix: a mass that gathers to one point (a ponytail) and hangs free from it
+    /// becomes one rope tied at that point, see <see cref="GatherTie"/>. The first conversion never sets it.</summary>
+    public static bool GatherRopes;
+    /// <summary>With <see cref="GatherRopes"/>: the first this many vertices of the planned mesh are the hair's own (the gather point is
+    /// measured on them); the rest belong to overlapping parts of the group. 0: all of them.</summary>
+    [ThreadStatic] public static int GatherSeedCount;
+    /// <summary>Part vertices within this distance (units) of the hair's own hanging mass join its rope.</summary>
+    public const float GatherJoin = 2f;
+    /// <summary>A band of height must hold at least this many vertices to count when measuring the gather point.</summary>
+    public const int GatherMinBand = 5;
+
     private static RigProposal PlanPass(Segmentation seg, Vector3[] hv, string prefix, BodyFrame? frame, bool splitWrap)
     {
         var notes = new List<string>();
         var depth = Depth(seg, hv);
         var moving = seg.Pieces.Where(p => p.Kind != PieceKind.ScalpCap).ToList();
         int total = moving.Sum(p => p.Verts.Length);
+        var gathered = GatherRopes ? GatheredMass(hv, GatherSeedCount) : null;
 
         // Region of each piece: where its lower half hangs.
         var regionOf = new Dictionary<int, Region>();
@@ -223,21 +235,32 @@ internal static class RegionRigger
             foreach (var grp in groups)
             {
                 var filter = filters[groups.IndexOf(grp)];
-                var all = grp.SelectMany(p => p.Verts).Where(v => filter == null || filter(v)).Distinct().ToArray();
+                var all = grp.SelectMany(p => p.Verts).Where(v => (filter == null || filter(v)) && gathered?.Mask[v] != true).Distinct().ToArray();
                 string name = groups.Count == 1 ? region.Key.ToString() : $"{region.Key}{(grp == groups[0] ? "L" : "R")}";
                 // A rope (ponytail, braid, tail) hanging from the bottom of this region gets a chain of its own.
                 float? tie = groups.Count == 1 && !(MergeRopes.TryGetValue(prefix, out var merge) && merge.Contains(name)) ? RopeStart(all, hv, depth) : null;
                 gs.Add(new RopeGroup(grp, name, bundle, all) { Tie = tie, Rope = tie is { } t ? all.Where(v => depth[v] >= t).ToList() : null });
             }
         }
+        // A mass gathered to one point (ponytail): one rope tied at the gather point, made of every vertex of the group that hangs
+        // from it, whatever piece or NIF it belongs to. The tie may lie above the scalp line (its depth is then negative).
+        if (gathered is { } gm)
+        {
+            var gverts = Enumerable.Range(0, hv.Length).Where(v => gm.Mask[v]).ToList();
+            var gb = new RigBundle { Id = bundles.Count };
+            bundles.Add(gb);
+            gs.Add(new RopeGroup(seg.Pieces.Where(p => p.Verts.Any(v => gm.Mask[v])).ToList(), Region.Back.ToString(), gb, gverts.ToArray())
+                { Tie = Segmenter.RootHeight - gm.TieZ, Rope = gverts, Gathered = true });
+            notes.Add($"gathered mass: {gverts.Count} vertices hang free from a gather point {gm.TieZ:0.0} units above the head origin: one rope, no head or spine weight past its root");
+        }
         // Rope membership by card: a card (piece) belongs to the rope when most of it hangs below the tie, so strands that only
         // end beside the rope keep their own weights. One large welded piece holding most of the group is cut by vertex.
-        foreach (var g in gs.Where(g => g.Rope != null)) ByCard(g, seg, depth, hv);
+        foreach (var g in gs.Where(g => g.Rope != null && !g.Gathered)) ByCard(g, seg, depth, hv);
         var inRope = new bool[hv.Length];
         foreach (var g in gs.Where(g => g.Rope != null)) foreach (var v in g.Rope!) inRope[v] = true;
         // A rope whose top runs on into another region's hair (a braid that curls from the back over the shoulder) is one
         // rope: follow it up through that hair to the real tie point. A rope below a sheet of its own hangs from that sheet.
-        foreach (var g in gs.Where(g => g.Rope != null))
+        foreach (var g in gs.Where(g => g.Rope != null && !g.Gathered))
         {
             // Only a rope with no sheet of its own above it (it would otherwise swing from the head).
             if (g.All.Where(v => !inRope[v]).Select(v => depth[v]).DefaultIfEmpty(0).Max() >= MinSheet) continue;
@@ -255,7 +278,7 @@ internal static class RegionRigger
         // ponytails are tied at the crown). Climb the stack, through cards classed as scalp hair too, to its top.
         var raw = hv.Select(v => Segmenter.RootHeight - v.Z).ToArray();
         // Without the head's surface, not for a rope that climbed into another region's hair: it hangs from the sheet chain there.
-        foreach (var g in gs.Where(g => g.Rope is { Count: > 0 } && (!g.Crossed || seg.HeadDist != null)))
+        foreach (var g in gs.Where(g => g.Rope is { Count: > 0 } && !g.Gathered && (!g.Crossed || seg.HeadDist != null)))
         {
             var stack = Stack(g.Rope!, seg, hv, inRope, followCurl: g.Crossed);
             if (stack.Count == 0) continue;
@@ -271,7 +294,7 @@ internal static class RegionRigger
         // the head down to the lowest of them and starts swinging below it.
         if (seg.HeadDist != null)
         {
-            foreach (var g in gs.Where(g => g.Rope is { Count: > 0 }))
+            foreach (var g in gs.Where(g => g.Rope is { Count: > 0 } && !g.Gathered))
             {
                 var vox = g.Rope!.Select(v => Voxel(hv[v])).ToHashSet();
                 // Only strips reaching well below the tie: the wraps of a ponytail's hair tie (knot) sit around the tie and stay
@@ -381,6 +404,8 @@ internal static class RegionRigger
                     notes.Add($"rope {g.Name}: {k} bone(s) at its top lie inside the head collider: static down to {a0:0.0} units below the scalp line");
                     rope = Build();
                 }
+            // The gathered rope hangs from its tie with no fade from the head: the first bone (static, as every chain's first bone) carries the root.
+            if (g.Gathered) rope.NoRootBlend = true;
             ropeIds.Add(rope.Id);
             if (g.Cleared) staticTop.Add(rope.Id);
             // The rope hangs from its own region's sheet chain; a rope that climbed into another region's hair hangs from the
@@ -462,12 +487,67 @@ internal static class RegionRigger
         return lower.Count > 0 && lower[lower.Count / 2] <= RopeWidth ? at : null;
     }
 
-    /// <summary>Width of a band when it is one connected bundle (1.5-unit cells seen from above), else infinity.</summary>
-    private static float Bundle(int[] band, Vector3[] hv)
+    /// <summary>
+    /// The gather point of a mass of hair that hangs free from one gathered root (a ponytail), as a height in head space (z up), or
+    /// null when the mesh is not such a mass. Measured on the mass itself, not from the scalp line: going down from the top of the mesh,
+    /// the narrow top (every band up to <see cref="RopeMassWidth"/> wide) is the gathered root, and the gather point is where it ends
+    /// (the tie may lie above the scalp line); the mass must then fan out wider and hang at least <see cref="RopeLength"/> below it,
+    /// may narrow again towards its end, must be one connected bundle in every band, must hold most of the mesh below the point, and
+    /// must hang to one side of the head axis (a cap or dome of hair around the head is not a tail). A mass narrow all the way down is
+    /// a rope for <see cref="RopeStart"/>, which runs first and is unchanged.
+    /// </summary>
+    public static float? GatherTie(int[] verts, Vector3[] hv)
+    {
+        if (verts.Length < 2 * GatherMinBand) return null;
+        var bands = verts.GroupBy(v => (int)MathF.Floor(hv[v].Z / 2)).OrderByDescending(g => g.Key).Select(g => (g.Key, V: g.ToArray())).Where(b => b.V.Length >= GatherMinBand).ToList();
+        if (bands.Count < 2) return null;
+        float? tie = null; bool narrow = true; float widest = 0;
+        foreach (var (key, band) in bands)
+        {
+            float w = Bundle(band, hv, float.MaxValue);
+            if (float.IsInfinity(w)) return null;
+            widest = MathF.Max(widest, w);
+            if (narrow && w <= RopeMassWidth) tie = key * 2f; else narrow = false;
+        }
+        if (tie is not { } tz || widest <= RopeMassWidth) return null;
+        if (tz - verts.Min(v => hv[v].Z) < RopeLength) return null;
+        var below = verts.Where(v => hv[v].Z <= tz).ToArray();
+        if (below.Length < 0.5f * verts.Length) return null;
+        float x0 = below.Min(v => hv[v].X), x1 = below.Max(v => hv[v].X), y0 = below.Min(v => hv[v].Y), y1 = below.Max(v => hv[v].Y);
+        if (x0 <= 0 && 0 <= x1 && y0 <= 0 && 0 <= y1) return null;
+        return tz;
+    }
+
+    /// <summary>
+    /// The mass that hangs from the gather point of the mesh's first <paramref name="seedCount"/> vertices (0: all of them): the seed
+    /// vertices at or below the point, and the other vertices (other NIFs of the group) at or below it within <see cref="GatherJoin"/>
+    /// of them. Null when the seed is not a gathered mass.
+    /// </summary>
+    public static (float TieZ, bool[] Mask)? GatheredMass(Vector3[] hv, int seedCount)
+    {
+        int n = seedCount > 0 && seedCount <= hv.Length ? seedCount : hv.Length;
+        if (GatherTie(Enumerable.Range(0, n).ToArray(), hv) is not { } tz) return null;
+        var mask = new bool[hv.Length];
+        var cells = new Dictionary<(int, int, int), List<int>>();
+        (int, int, int) Key(Vector3 p) => ((int)MathF.Floor(p.X / GatherJoin), (int)MathF.Floor(p.Y / GatherJoin), (int)MathF.Floor(p.Z / GatherJoin));
+        for (int v = 0; v < n; v++)
+            if (hv[v].Z <= tz) { mask[v] = true; var k = Key(hv[v]); if (!cells.TryGetValue(k, out var l)) cells[k] = l = []; l.Add(v); }
+        for (int v = n; v < hv.Length; v++)
+        {
+            if (hv[v].Z > tz) continue;
+            var (x, y, z) = Key(hv[v]);
+            for (int dx = -1; dx <= 1 && !mask[v]; dx++) for (int dy = -1; dy <= 1 && !mask[v]; dy++) for (int dz = -1; dz <= 1 && !mask[v]; dz++)
+                if (cells.TryGetValue((x + dx, y + dy, z + dz), out var l) && l.Any(s => Vector3.DistanceSquared(hv[s], hv[v]) <= GatherJoin * GatherJoin)) mask[v] = true;
+        }
+        return (tz, mask);
+    }
+
+    /// <summary>Width of a band when it is one connected bundle (1.5-unit cells seen from above) no wider than <paramref name="limit"/>, else infinity.</summary>
+    private static float Bundle(int[] band, Vector3[] hv, float limit = RopeMassWidth)
     {
         float wx = band.Max(v => hv[v].X) - band.Min(v => hv[v].X), wy = band.Max(v => hv[v].Y) - band.Min(v => hv[v].Y);
         float w = MathF.Max(wx, wy);
-        if (w > RopeMassWidth) return float.PositiveInfinity;
+        if (w > limit) return float.PositiveInfinity;
         // Connected cells (1.5 units seen from above); a few stray strands beside the bundle (under 15% of the band) are allowed.
         var count = band.GroupBy(v => ((int)MathF.Floor(hv[v].X / 1.5f), (int)MathF.Floor(hv[v].Y / 1.5f))).ToDictionary(g => g.Key, g => g.Count());
         var seen = new HashSet<(int, int)>();
@@ -518,6 +598,7 @@ internal static class RegionRigger
         public bool Crossed { get; set; }
         public bool Stacked { get; set; }
         public bool Cleared { get; set; }
+        public bool Gathered { get; set; }
         public RigLine? Sheet { get; set; }
     }
 

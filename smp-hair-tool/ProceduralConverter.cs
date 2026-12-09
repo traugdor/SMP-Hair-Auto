@@ -75,7 +75,29 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
             try { if (File.Exists(f)) File.Delete(f); } catch (IOException) { }
     }
 
+    /// <summary>
+    /// Set only by Inspect and Fix while it converts hairs flagged for a free-hanging mass that kept head or spine weight: the hair
+    /// and its overlapping parts of the same kind are planned as ONE mesh (one rig, one XML), and only chains of the per-strand
+    /// rig hold their shape. The first conversion of every hair never sets it.
+    /// </summary>
+    public static bool GroupPlan;
+
+    /// <summary>Called with the hair and each output file just before the file is replaced (Inspect and Fix keeps what it replaces until the fix is confirmed).</summary>
+    public static Action<HairNif, string>? BeforeCommit;
+
+    /// <summary>Parts whose mean distance to the hair's own vertices (units) is within this overlap it: they are the same hair (a group plan joins them).</summary>
+    public const float GroupOverlap = 2f;
+    /// <summary>A NIF hangs (is not a cap or a scrunchie) when at least this share of its vertices lies at least <see cref="RegionRigger.MinChain"/> below the scalp line.</summary>
+    public const float HangingShare = 0.1f;
+
     public ConvertResult Convert(HairNif target)
+    {
+        var opened = new List<NifFile>();
+        try { return Convert(target, opened); }
+        finally { foreach (var n in opened) n.Dispose(); }
+    }
+
+    private ConvertResult Convert(HairNif target, List<NifFile> opened)
     {
         var res = new ConvertResult { Source = target.FullPath, TemplateReason = "procedural", Parts = [] };
         var mainPaths = OutputPaths.For(opt, target.MeshPath);
@@ -83,16 +105,27 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
 
         var parts = FindParts(target, out var skippedParts);
         using var main = Nif.Load(target.FullPath);
-        var mainRig = Plan(main, BonePrefix(target.MeshPath));
+        // Group plan: the hair and the parts joined to it are one rig; each NIF keeps the plans of its own shapes.
+        var loaded = new Dictionary<string, NifFile>(StringComparer.OrdinalIgnoreCase);
+        var joinedPlans = new Dictionary<string, List<ShapePlan>>(StringComparer.OrdinalIgnoreCase);
+        var groupNotes = new List<string>();
+        Rigged mainRig;
+        Rigged groupRig;
+        if (GroupPlan)
+        {
+            groupRig = PlanGroup(main, target, parts, opened, loaded, joinedPlans, groupNotes);
+            mainRig = groupRig with { Plans = joinedPlans[target.FullPath] };
+        }
+        else groupRig = mainRig = Plan(main, BonePrefix(target.MeshPath));
         if (mainRig.Plans.Count == 0) { res.Skipped = "no skinned shape weighted to NPC Head"; return res; }
         // A texture on the scalp (nothing stands off or hangs from the head): nothing to simulate. An output an earlier run left for it goes.
         if (opt.ScalpOnlyDistance > 0 && mainRig.StandOff is { } stand && stand < opt.ScalpOnlyDistance)
         {
-            if (opt.Overwrite) RemoveOutput(parts, mainPaths);
+            if (opt.Overwrite && !GroupPlan) RemoveOutput(parts, mainPaths);
             res.Skipped = $"scalp only: the whole hair lies within {stand:0.0} units of the head (limit {opt.ScalpOnlyDistance:0.0}), nothing to move";
             return res;
         }
-        res.Notes = [.. mainRig.Notes];
+        res.Notes = [.. mainRig.Notes, .. groupNotes];
         res.Stress.AddRange(mainRig.Stress.Select(x => x.Named(Path.GetFileName(target.MeshPath))));
         if (mainRig.Stress.Any(x => x.Status == "FAIL")) { res.Skipped = "stress test failed: " + string.Join("; ", mainRig.Notes); return res; }
         // Short hair (the per-strand rig) only when asked: its results may need the weights fine-tuned by hand.
@@ -103,16 +136,15 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         var outputs = new List<(Part Part, NifFile Nif, Rigged Rig, OutputPaths Paths)>();
         if (mainRig.Chains.Count > 0) outputs.Add((new Part(target.MeshPath, target.FullPath, "hair"), main, mainRig, mainPaths));
 
-        var mainVerts = mainRig.Plans.SelectMany(p => p.HeadVerts).ToArray();
-        var mainWeights = mainRig.Plans.SelectMany(p => p.Weights).ToArray();
-        var opened = new List<NifFile>();
+        var mainVerts = groupRig.Plans.SelectMany(p => p.HeadVerts).ToArray();
+        var mainWeights = groupRig.Plans.SelectMany(p => p.Weights).ToArray();
         var pending = new List<string>();
+        var orphans = new List<string>();
         try
         {
             foreach (var part in parts)
             {
-                var pn = Nif.Load(part.File);
-                opened.Add(pn);
+                if (!loaded.TryGetValue(part.File, out var pn)) { pn = Nif.Load(part.File); opened.Add(pn); }
                 if (Nif.SmpXmlPath(pn) != null) { res.Notes.Add($"{part.MeshRel}: already SMP, left alone"); continue; }
                 var pv = HeadVertsOf(pn);
                 if (pv.Count == 0) { res.Notes.Add($"{part.MeshRel}: not skinned to NPC Head, left alone"); continue; }
@@ -120,12 +152,22 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 double dist = mainVerts.Length == 0 ? double.MaxValue : MeanNearest(pv.SelectMany(x => x.Verts).ToArray(), mainVerts);
                 Rigged rig;
                 string role;
-                if (dist < DuplicatePartDistance && mainRig.Chains.Count > 0)
+                if (joinedPlans.TryGetValue(part.File, out var joined))
+                {
+                    // Planned with the hair as one mesh (group plan): the hair's chains, the weights of this NIF's own shapes.
+                    role = "part of the hair's group plan (one rig, shared XML)";
+                    rig = groupRig with { Plans = joined };
+                }
+                else if (dist < DuplicatePartDistance && mainRig.Chains.Count > 0)
                 {
                     // Same surface as the hair (KS hairline copies): same bones, weights from the nearest hair vertex.
                     role = "duplicate of hair (same rig)";
                     var plans = pv.Select(x =>
                     {
+                        // Group plan: a cap or scrunchie (nothing hangs from it) keeps its own head weights; only hanging copies follow the rig.
+                        // (A hairline copy of a joined NIF of the same size is no cap, even where that NIF itself hangs little: it follows the rig.)
+                        bool copyOfJoined = joinedPlans.Values.Any(pl => { var jv = pl.SelectMany(q => q.HeadVerts).ToArray(); return jv.Length > 0 && x.Verts.Length >= 0.5f * jv.Length && x.Verts.Length <= 2f * jv.Length && MeanNearest(x.Verts, jv) < DuplicatePartDistance; });
+                        if (joinedPlans.Count > 1 && !Hangs(x.Verts) && !copyOfJoined) return new ShapePlan(x.Shape, x.Verts, OriginalWeightsOf(pn, x.Shape));
                         var near = new int[x.Verts.Length];
                         Parallel.For(0, near.Length, i => near[i] = NearestIndex(mainVerts, x.Verts[i], i));
                         return new ShapePlan(x.Shape, x.Verts, near.Select(j => mainWeights[j]).ToArray());
@@ -134,8 +176,9 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 }
                 else
                 {
-                    // Separate parts (a braid) keep the strand rig: it has always worked for them.
-                    rig = Plan(pn, BonePrefix(part.MeshRel), regionsAllowed: false);
+                    // Separate parts keep the strand rig, except a braid, dreadlock or tail: a part that hangs from the head as a rope
+                    // (the same test the hair itself uses) is planned as a rope, one free chain.
+                    rig = Plan(pn, BonePrefix(part.MeshRel), regionsAllowed: false, ropeOnly: true);
                     res.Stress.AddRange(rig.Stress.Select(x => x.Named(Path.GetFileName(part.MeshRel))));
                     if (rig.Stress.Any(x => x.Status == "FAIL")) { res.Parts!.Add($"{part.MeshRel}: left alone (stress test failed)"); continue; }
                     role = rig.Chains.Count > 0 ? $"own rig ({rig.Chains.Count} chains)" : "no physics (" + string.Join("; ", rig.Notes) + ")";
@@ -150,9 +193,21 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
             // Every file of the hair is written under a temporary name and renamed only when all of them are done, so a crash
             // or kill never leaves a half-written hair (a NIF without its XML) in the output mod.
             // FSMP names head part geometry after the head part's editor ID; keep the NIF name too for non-head-part use.
-            List<string> ShapesOf(Part part, Rigged rig) => rig.Plans.Select(p => p.Shape)
-                .Concat(HeadPartIndex.EditorIds.GetValueOrDefault(HeadPartIndex.Norm(part.MeshRel)) ?? [])
-                .Distinct().ToList();
+            // A NIF shape name that is also the editor ID of a head part using another model (hair mods copy shape names between
+            // their NIFs) makes FSMP attach that other part's geometry, skinned to that hair's bones, to this system: those bones
+            // are created again here without defaults or constraints and fall free. Such names are left out of the XML.
+            var ownModels = new[] { target.MeshPath }.Concat(parts.Select(p => p.MeshRel)).Select(HeadPartIndex.Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var foreignIds = HeadPartIndex.EditorIds.Where(kv => !ownModels.Contains(kv.Key)).SelectMany(kv => kv.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var ownIds = HeadPartIndex.EditorIds.Where(kv => ownModels.Contains(kv.Key)).SelectMany(kv => kv.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            List<string> ShapesOf(Part part, Rigged rig)
+            {
+                var names = rig.Plans.Select(p => p.Shape).ToList();
+                foreach (var n in names.Where(n => foreignIds.Contains(n) && !ownIds.Contains(n)).Distinct())
+                    res.Notes!.Add($"{Path.GetFileName(part.MeshRel)}: shape \"{n}\" is also the name of another hair's head part; left out of the XML so that part's bones are not created again here");
+                return names.Where(n => !foreignIds.Contains(n) || ownIds.Contains(n))
+                    .Concat(HeadPartIndex.EditorIds.GetValueOrDefault(HeadPartIndex.Norm(part.MeshRel)) ?? [])
+                    .Distinct().ToList();
+            }
             // A part that duplicates the hair (KS hairline) shares the hair's single XML, as in KS: the hair's XML lists the shapes
             // of both NIFs, and the part's NIF points at it. Two XMLs with the same bones would be two physics systems on one set of bones.
             bool SharesHairXml(Part part, Rigged rig) => part.File != target.FullPath && ReferenceEquals(rig.Chains, mainRig.Chains);
@@ -186,6 +241,8 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 }
                 Nif.Save(nif, paths.Nif + Partial);
                 pending.Add(paths.Nif);
+                // Group plan: a part that now shares the hair's XML no longer needs the XML its first conversion wrote for it.
+                if (shared && GroupPlan && !paths.Xml.Equals(mainPaths.Xml, StringComparison.OrdinalIgnoreCase) && File.Exists(paths.Xml)) orphans.Add(paths.Xml);
                 if (shared) { res.Outputs.Add(paths.Nif); res.RestPoseMaxError = Math.Max(res.RestPoseMaxError ?? 0, Math.Round(Validator.RestPose(paths.Nif + Partial).Max, 5)); continue; }
                 var chainBones = rig.Chains.SelectMany(ch => ch.Bones).ToHashSet();
                 var anchors = AllSkinBones(nif).Concat(sharing.SelectMany(o => AllSkinBones(o.Nif))).Concat(colliders?.SelectMany(c => c.Bones) ?? []).Distinct()
@@ -205,7 +262,7 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 // Short hair holds its shape (springs back to the rest pose): the hair's own mesh and its copies (hairlines), not
                 // pieces attached to another hair as extra parts (braids, buns), which keep their physics.
                 bool hold = ReferenceEquals(rig.Chains, mainRig.Chains) && mainRig.Strand && !IsExtraPart(target.MeshPath);
-                var xml = ProcXml.Build(rig.Chains, hairShapes, cols, anchors, Path.GetFileName(part.MeshRel), bundleLinks: rig.BundleLinks, hairMargin: hairMargin, holdShape: hold);
+                var xml = ProcXml.Build(rig.Chains, hairShapes, cols, anchors, Path.GetFileName(part.MeshRel), bundleLinks: rig.BundleLinks, hairMargin: hairMargin, holdShape: hold, holdPerChain: GroupPlan);
                 Directory.CreateDirectory(Path.GetDirectoryName(paths.Xml)!);
                 xml.Save(paths.Xml + Partial);
                 pending.Add(paths.Xml);
@@ -223,15 +280,16 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 }
                 else res.PartXmls.Add(paths.Xml);
             }
-            foreach (var f in pending) { File.Move(f + Partial, f, overwrite: true); res.Written.Add(f); }
+            foreach (var f in pending) { BeforeCommit?.Invoke(target, f); File.Move(f + Partial, f, overwrite: true); res.Written.Add(f); }
             pending.Clear();
+            // Backed up first (BeforeCommit), so a fix that is put back restores them.
+            foreach (var f in orphans) { BeforeCommit?.Invoke(target, f); try { File.Delete(f); res.Notes.Add($"group plan: removed {Path.GetFileName(f)} (the hair and its parts share one XML now)"); } catch (IOException) { } }
             res.Output ??= outputs[0].Paths.Nif;
             res.Xml ??= outputs[0].Paths.Xml;
             return res;
         }
         finally
         {
-            foreach (var n in opened) n.Dispose();
             foreach (var f in pending) try { File.Delete(f + Partial); } catch (IOException) { }
         }
     }
@@ -273,6 +331,75 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         return parts;
     }
 
+    /// <summary>
+    /// Group plan: the hair's shapes and those of its extra parts that overlap it and hang (not a cap or scrunchie) are planned as one mesh when the hair is a mass
+    /// gathered to one point (a ponytail): everything hanging from that gather point becomes one rope, see <see cref="RegionRigger.GatherTie"/>. A hairline copy of the hair (same surface) keeps
+    /// copying the hair's weights afterwards; caps, scrunchies and parts of another kind are planned alone, as before. The plans
+    /// come back per NIF in <paramref name="plansByFile"/> (keyed by the NIF's file, the hair's included).
+    /// </summary>
+    private Rigged PlanGroup(NifFile main, HairNif target, List<Part> parts, List<NifFile> opened, Dictionary<string, NifFile> loaded,
+        Dictionary<string, List<ShapePlan>> plansByFile, List<string> notes)
+    {
+        // The hair and its parts are one hair: the NIF that is a mass gathered to one point (a ponytail) leads, and every other part
+        // that hangs and has vertices within GatherJoin of that mass joins it, so all of it hanging from the gather point is one rope.
+        // With no such mass the hair is planned alone, exactly as in the first conversion.
+        var cands = new List<(string File, NifFile Nif, string Rel, Vector3[] V)> { (target.FullPath, main, target.MeshPath, HeadVertsOf(main).SelectMany(x => x.Verts).ToArray()) };
+        foreach (var part in parts)
+        {
+            var pn = Nif.Load(part.File);
+            opened.Add(pn);
+            loaded[part.File] = pn;
+            if (Nif.SmpXmlPath(pn) != null) continue;
+            var pv = HeadVertsOf(pn).SelectMany(x => x.Verts).ToArray();
+            if (pv.Length > 0) cands.Add((part.File, pn, part.MeshRel, pv));
+        }
+        var mainVerts = cands[0].V;
+        int lead = cands.FindIndex(c => c.V.Length > 0 && RegionRigger.GatherTie(Enumerable.Range(0, c.V.Length).ToArray(), c.V) != null);
+        var members = new List<(string File, NifFile Nif, string Rel)> { (target.FullPath, main, target.MeshPath) };
+        var seedVerts = mainVerts.Length;
+        bool gathered = lead >= 0;
+        if (gathered)
+        {
+            var joined = new List<(string File, NifFile Nif, string Rel, Vector3[] V)> { cands[lead] };
+            foreach (var c in cands.Where((_, i) => i != lead))
+            {
+                bool isMain = c.File == target.FullPath;
+                if (joined.Any(j => MeanNearest(c.V, j.V) < DuplicatePartDistance) && !isMain) continue;   // a hairline copy: copies the hair's weights afterwards
+                var all = joined.SelectMany(j => j.V).Concat(c.V).ToArray();
+                // The hair itself always joins: it is the hair the head part belongs to, and the part of it that hangs from the gather point
+                // (its vertices inside the mass) becomes rope, while the rest of it (scalp hair) is planned as before. Only other parts need
+                // vertices in the mass to join.
+                if (isMain) { joined.Add(c); continue; }
+                int near = RegionRigger.GatheredMass(all, joined.Sum(j => j.V.Length)) is { } gm ? Enumerable.Range(joined.Sum(j => j.V.Length), c.V.Length).Count(i => gm.Mask[i]) : 0;
+                if (!Hangs(c.V) || near < RegionRigger.GatherMinBand)
+                {
+                    notes.Add($"{c.Rel}: group plan: not joined ({(Hangs(c.V) ? "nothing of it hangs from the gather point" : "a cap or scrunchie: nothing hangs from it")})");
+                    continue;
+                }
+                joined.Add(c);
+            }
+            if (gathered)
+            {
+                members = joined.Select(j => (j.File, j.Nif, j.Rel)).ToList();
+                seedVerts = cands[lead].V.Length;
+            }
+        }
+        if (members.Count > 1) notes.Add($"group plan: {string.Join(", ", members.Select(m => Path.GetFileName(m.Rel)))} planned as one mesh");
+        var rig = PlanMembers(members.Select(m => m.Nif).ToList(), BonePrefix(target.MeshPath), regionsAllowed: true, combine: gathered, seedVerts: seedVerts);
+        int at = 0;
+        foreach (var m in members)
+        {
+            int n = HeadVertsOf(m.Nif).Count;
+            plansByFile[m.File] = rig.Plans.Skip(at).Take(n).ToList();
+            at += n;
+        }
+        return rig;
+    }
+
+    /// <summary>At least <see cref="HangingShare"/> of the vertices (head space) hang <see cref="RegionRigger.MinChain"/> or more below the scalp line.</summary>
+    private static bool Hangs(Vector3[] hv) =>
+        hv.Length > 0 && hv.Count(v => Segmenter.RootHeight - v.Z >= RegionRigger.MinChain) >= HangingShare * hv.Length;
+
     /// <summary>The path with the on-disk casing of each component (head part models are stored lower-case).</summary>
     private static string ActualCase(string path)
     {
@@ -293,7 +420,14 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         return d?.Parent?.FullName ?? Path.GetDirectoryName(file)!;
     }
 
-    private Rigged Plan(NifFile nif, string prefix, bool regionsAllowed = true)
+    private Rigged Plan(NifFile nif, string prefix, bool regionsAllowed = true, bool ropeOnly = false) => PlanMembers([nif], prefix, regionsAllowed, combine: false, ropeOnly: ropeOnly);
+
+    /// <summary>
+    /// Plans the shapes of <paramref name="nifs"/> skinned to NPC Head. Normally every shape is rigged on its own;
+    /// with <paramref name="combine"/> all of them are one mesh (head-space vertices and triangles concatenated, one segmentation,
+    /// one rig, weights written back per shape): the way a hair split over several NIFs is rigged by Inspect and Fix's group plan.
+    /// </summary>
+    private Rigged PlanMembers(IReadOnlyList<NifFile> nifs, string prefix, bool regionsAllowed, bool combine, int seedVerts = 0, bool ropeOnly = false)
     {
         var plans = new List<ShapePlan>();
         var notes = new List<string>();
@@ -305,23 +439,50 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         var frame = BodyFrameOf(collision);
         bool strand = false, anyRegions = false;
         var standOff = new List<float>(); bool standKnown = true;
-        using var shapes = nif.GetShapes();
-        int si = 0;
-        foreach (var s in shapes)
-            using (s)
+        // Shapes (and their lists) stay open until every unit is planned: a combined unit spans several NIFs.
+        var holders = new List<IDisposable>();
+        var units = new List<List<(NifFile Nif, NiShape S)>>();
+        int shapeCount = 0;
+        try
+        {
+            RegionRigger.GatherSeedCount = combine ? seedVerts : 0;
+            var eligible = new List<(NifFile Nif, NiShape S)>();
+            foreach (var nif in nifs)
             {
-                if (!s.IsSkinned() || !Nif.BoneNames(nif, s).Contains(Nif.HeadBone)) continue;
-                var hv = Nif.HeadSpaceVerts(nif, s);
-                string p = shapes.Count > 1 ? $"{prefix} s{si}" : prefix;
-                var g = collision?.GlobalVerts(nif, s, Nif.HeadBone);
+                var shapes = nif.GetShapes();
+                holders.Add(shapes);
+                shapeCount += shapes.Count;
+                foreach (var s in shapes)
+                {
+                    holders.Add(s);
+                    if (!s.IsSkinned() || !Nif.BoneNames(nif, s).Contains(Nif.HeadBone)) continue;
+                    eligible.Add((nif, s));
+                }
+            }
+            if (combine) { if (eligible.Count > 0) units.Add(eligible); }
+            else units.AddRange(eligible.Select(m => new List<(NifFile, NiShape)> { m }));
+
+            int si = 0;
+            foreach (var unit in units)
+            {
+                string p = !combine && shapeCount > 1 ? $"{prefix} s{si}" : prefix;
+                // The unit as one mesh: shape k occupies vertices [off[k], off[k] + n[k]).
+                var hvParts = unit.Select(m => Nif.HeadSpaceVerts(m.Nif, m.S)).ToList();
+                var off = new int[unit.Count + 1];
+                for (int k = 0; k < unit.Count; k++) off[k + 1] = off[k] + hvParts[k].Length;
+                var hv = hvParts.SelectMany(x => x).ToArray();
+                var tris = new List<int>();
+                for (int k = 0; k < unit.Count; k++) tris.AddRange(Triangles(unit[k].S).Select(i => i + off[k]));
+                var gParts = collision == null ? null : unit.Select(m => collision.GlobalVerts(m.Nif, m.S, Nif.HeadBone)).ToList();
+                var g = gParts == null || gParts.Any(x => x == null) ? null : gParts.SelectMany(x => x!).ToArray();
                 var surf = g == null ? null : collision!.HeadSurface(g);
                 if (surf?.Dist is { } sd) standOff.AddRange(sd); else standKnown = false;
-                var seg = Segmenter.Run(hv, Triangles(s), g == null ? null : collision!.BodyDistances(g), surf?.Dist);
+                var seg = Segmenter.Run(hv, tris.ToArray(), g == null ? null : collision!.BodyDistances(g), surf?.Dist);
                 seg.HeadInside = surf?.Inside;
                 // Hair lying below the skull follows Spine2 there (only when the mesh is skinned to it, as KS hair is).
-                var shapeFrame = Nif.BoneNames(nif, s).Contains(RegionRigger.Spine2) ? frame : null;
-                var orig = OriginalWeights(nif, s);
-                var sum = new StressSummary { Shape = s.name.get() };
+                var shapeFrame = unit.Any(m => Nif.BoneNames(m.Nif, m.S).Contains(RegionRigger.Spine2)) ? frame : null;
+                var orig = unit.SelectMany(m => OriginalWeights(m.Nif, m.S)).ToArray();
+                var sum = new StressSummary { Shape = string.Join(", ", unit.Select(m => m.S.name.get())) };
 
                 // Rig, stress test, and fall back locally until it passes: first tighten only the links that stretch (to half
                 // their swing), then reduce the physics weight of only the lines that still fail (halving, down to a quarter).
@@ -332,19 +493,20 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 (string Bone, float W)[][] w;
                 (Fallback Fb, RigProposal Rig, (string, float)[][] W, StressReport Rep)? prev = null;
                 // Long hair gets the region rig; shorter hair too when it has a tail (ponytail, braid), which then becomes a rope.
-                bool regions = regionsAllowed && (RegionRigger.Length(seg, hv) >= RegionRigger.MinLength ||
-                                                  RegionRigger.Plan(seg, hv, p).Lines.Any(l => l.Bones.Any(b => b.Contains(" Rope "))));
+                // ropeOnly (a separate part): only a rope (a tail hanging from the head) gets the region rig, never length alone.
+                bool regions = regionsAllowed && RegionRigger.Length(seg, hv) >= RegionRigger.MinLength ||
+                               (regionsAllowed || ropeOnly) && RegionRigger.Plan(seg, hv, p).Lines.Any(l => l.Bones.Any(b => b.Contains(" Rope ")));
                 // Short hair: measure every strand from where it lies on the skull, so volume standing off the head is rigged too.
                 if (!regions && opt.SkullRoots && seg.HeadDist != null)
                 {
-                    seg = Segmenter.Run(hv, Triangles(s), seg.BodyDist, seg.HeadDist, skullRoots: true);
+                    seg = Segmenter.Run(hv, tris.ToArray(), seg.BodyDist, seg.HeadDist, skullRoots: true);
                     seg.HeadInside = surf?.Inside;
                 }
                 if (regions) anyRegions = true; else strand = true;
                 for (int round = 0; ; round++)
                 {
                     rig = regions ? RegionRigger.Plan(seg, hv, p, shapeFrame) : RigPlanner.Plan(seg, hv, p, fb, pinned);
-                    if (regions) { notes.AddRange(rig.Notes.Select(n => $"{s.name.get()}: {n}")); w = FinalWeights(rig, orig, uncapped: true); sum.Status = "SKIPPED"; break; }
+                    if (regions) { notes.AddRange(rig.Notes.Select(n => $"{sum.Shape}: {n}")); w = FinalWeights(rig, orig, uncapped: true); sum.Status = "SKIPPED"; break; }
                     w = FinalWeights(rig, orig, freeTips: true, offHead: opt.HeadAwareShortHair ? OffHeadShare(seg, hv) : null);
                     if (opt.SkipStressTest) { sum.Status = "SKIPPED"; break; }
                     var rep = StressTest.Run(seg, rig, hv, w, headM, body);
@@ -413,17 +575,29 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                     if (cleared > 0) notes.Add($"{sum.Shape}: {cleared} vertices start inside the head collider: physics weight cleared there (blended out over {CollisionSetup.ClearBlend} units)");
                 }
 
-                var shapeChains = rig.Chains();
+                // Only the strand rig holds its shape (per chain in Inspect and Fix's group plan; see ProcXml.Build).
+                var shapeChains = rig.Chains(hold: !regions);
                 if (shapeChains.Count == 0) notes.Add($"{sum.Shape}: no strand long enough for a chain");
                 chains.AddRange(shapeChains);
                 links.AddRange(rig.BundleLinks());
-                (float, float)[]? ropeClear = rig.RopeVerts is { } rv && surf is { } sf && seg.BodyDist is { } bdist
+                var ropeVerts = rig.RopeVerts is { } rv && surf is { } sf && seg.BodyDist is { } bdist
                     // Only the moving part of the rope: the hair at its tie stays with the head and is never pushed.
                     ? Enumerable.Range(0, hv.Length).Where(v => rv[v] && w[v].Where(x => !x.Bone.StartsWith("NPC ")).Sum(x => x.W) >= 0.5f)
-                        .Select(v => (MathF.Abs(sf.Signed[v]), bdist[v])).ToArray() : null;
-                plans.Add(new ShapePlan(s.name.get(), hv, w, ropeClear));
+                        .ToDictionary(v => v, v => (MathF.Abs(sf.Signed[v]), bdist[v])) : null;
+                for (int k = 0; k < unit.Count; k++)
+                {
+                    int a = off[k], b = off[k + 1];
+                    (float, float)[]? ropeClear = ropeVerts?.Where(kv => kv.Key >= a && kv.Key < b).Select(kv => kv.Value).ToArray();
+                    plans.Add(new ShapePlan(unit[k].S.name.get(), hv[a..b], w[a..b], ropeClear));
+                }
                 si++;
             }
+        }
+        finally
+        {
+            RegionRigger.GatherSeedCount = 0;
+            foreach (var h in holders) h.Dispose();
+        }
         float? stand = null;
         if (standKnown && standOff.Count > 0) { standOff.Sort(); stand = standOff[Math.Min(standOff.Count - 1, (int)(standOff.Count * 0.99))]; }
         return new Rigged(chains, plans, notes, links, stress, strand) { Regions = anyRegions, StandOff = stand };
@@ -604,6 +778,13 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         return all;
     }
 
+    private static (string Bone, float W)[][] OriginalWeightsOf(NifFile nif, string shape)
+    {
+        using var shapes = nif.GetShapes();
+        foreach (var s in shapes) using (s) if (s.name.get() == shape) return OriginalWeights(nif, s);
+        throw new InvalidOperationException($"shape {shape} not found");
+    }
+
     private static List<(string Shape, Vector3[] Verts)> HeadVertsOf(NifFile nif)
     {
         var r = new List<(string, Vector3[])>();
@@ -782,15 +963,17 @@ internal static class ProcXml
     /// does not drag the volume down (without a spring, every link sags to its limit).</param>
     public static XDocument Build(List<HairChain> chains, List<string> hairShapes, List<EmbeddedCollider> colliders,
         List<string> anchors, string source, IReadOnlyList<string>? externalTags = null, List<(string A, string B)>? bundleLinks = null,
-        float hairMargin = 0, bool holdShape = false)
+        float hairMargin = 0, bool holdShape = false, bool holdPerChain = false)
     {
         float maxLen = chains.Max(c => c.Length);
         // KS long hairs use damping 0.6-0.7; longer hair gets slightly more damping and a little more swing.
         // KS long hairs use damping 0.6-0.7.
         float damping = Math.Clamp(0.6f + maxLen * 0.003f, 0.6f, 0.7f);
         var (swing, side, twist) = Limits(maxLen);
-        if (holdShape) { swing = MathF.Min(swing, HoldSwing); side = MathF.Min(side, HoldSwing * 0.6f); twist = MathF.Min(twist, HoldSwing); }
-        float stiff = holdShape ? HoldStiffness : 0f;
+        // holdPerChain (Inspect and Fix's group plan): only the chains marked Hold (per-strand rig) hold their shape; rope and region
+        // chains keep the free limits. Otherwise the whole hair holds, as always.
+        bool Held(HairChain c) => holdShape && (!holdPerChain || c.Hold);
+        var (hSwing, hSide, hTwist) = (MathF.Min(swing, HoldSwing), MathF.Min(side, HoldSwing * 0.6f), MathF.Min(twist, HoldSwing));
 
         var sys = new XElement("system");
         sys.Add(new XComment($" Generated by smp-hair-tool from {source}: {chains.Count} chains, {chains.Sum(c => c.Bones.Length)} bones. "));
@@ -855,12 +1038,13 @@ internal static class ProcXml
         // Links only (the kinematic first bone needs no constraint). Sideways and twist are tighter than
         // forward/back so a bundle swings as one piece instead of splaying.
         // Each link's limits scale with its chain's per-link scale (tightened links, soft contact): one default per scale.
-        var allLinks = chains.SelectMany(c => c.Bones.Skip(1).Select((b, j) => (A: b, B: c.Bones[j], K: c.Scale(j + 1))))
-            .Concat(chains.Where(c => RootDynamic(c)).Select(c => (A: c.Bones[0], B: c.AttachBone!, K: c.Scale(0))));
-        foreach (var grp in allLinks.GroupBy(l => MathF.Round(l.K, 3)).OrderByDescending(g => g.Key))
+        var allLinks = chains.SelectMany(c => c.Bones.Skip(1).Select((b, j) => (A: b, B: c.Bones[j], K: c.Scale(j + 1), Hold: Held(c))))
+            .Concat(chains.Where(c => RootDynamic(c)).Select(c => (A: c.Bones[0], B: c.AttachBone!, K: c.Scale(0), Hold: Held(c))));
+        foreach (var grp in allLinks.GroupBy(l => (K: MathF.Round(l.K, 3), l.Hold)).OrderBy(g => g.Key.Hold).ThenByDescending(g => g.Key.K))
         {
-            float k = grp.Key;
-            sys.Add(ConstraintDefault(swing * k, side * k, twist * k, stiff));
+            float k = grp.Key.K;
+            bool hold = grp.Key.Hold;
+            sys.Add(hold ? ConstraintDefault(hSwing * k, hSide * k, hTwist * k, HoldStiffness) : ConstraintDefault(swing * k, side * k, twist * k));
             sys.Add(new XElement("constraint-group", grp.Select(l =>
                 new XElement("generic-constraint", new XAttribute("bodyA", l.A), new XAttribute("bodyB", l.B)))));
         }

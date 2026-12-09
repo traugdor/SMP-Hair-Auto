@@ -104,7 +104,7 @@
                 <Button x:Name="BakedButton" Content="Baked hairs..." Click="Baked_Click"
                         ToolTip="Opens a window for hair that is baked into an NPC's face file but has no hair mesh anywhere (the main scan cannot see it). It finds those hairs, converts them to SMP and bakes them back into each NPC's face. Optional."/>
                 <Button x:Name="InspectButton" Content="Inspect and Fix" Click="Inspect_Click"
-                        ToolTip="Checks every converted hair in the output mod (what could make it fly off, tear or sag in game), then converts again only the hairs flagged for a far piece, keeping each result only if Inspect no longer flags it. Needs the same source folders as Convert."/>
+                        ToolTip="Checks every converted hair in the output mod (what could make it fly off, tear or sag in game), then converts again only the hairs flagged for a far piece, a rope lying in its own sheet, or a free-hanging ponytail that kept head or spine weight (planned together with its overlapping parts), keeping each result only if Inspect no longer flags it. Needs the same source folders as Convert."/>
             </StackPanel>
         </Grid>
 

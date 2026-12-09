@@ -61,6 +61,13 @@ internal static class HairCheck
     /// </summary>
     public const float EmbeddedDist = 1.5f, EmbeddedShare = 0.9f, EmbeddedReach = 3f;
     public const int EmbeddedMinVerts = 50;
+    /// <summary>
+    /// "9 group rope": a free-hanging mass gathered to one point (a ponytail) is flagged when, over the whole mass below its gather point, at least this
+    /// share of the vertices' weight is still on head/spine bones (mean), or at least <see cref="GroupHeldShare"/> of its
+    /// vertices move on chains with the short-hair hold; masses with fewer than <see cref="GroupMinVerts"/> vertices there are ignored.
+    /// </summary>
+    public const float GroupHeadShare = 0.2f, GroupHeldShare = 0.5f;
+    public const int GroupMinVerts = 20;
     /// <summary>Angular limits wider than this (radians) let tips swing through the colliders.</summary>
     public const float WideLimit = 0.5f;
 
@@ -110,6 +117,7 @@ internal static class HairCheck
             results[i] = r;
             lock (io) onEach?.Invoke(r, ++done, files.Count);
         });
+        ApplyGroupRope(outMod, results);
         return results.OrderBy(r => Rank(r.Severity)).ThenBy(r => r.Nif, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
@@ -155,9 +163,188 @@ internal static class HairCheck
                 && File.Exists(XmlOf(f)) && Bones(XmlOf(f)).SetEquals(Bones(XmlOf(file))));
             list.Add(CheckOne(meshes, file, hl, col, edids));
         }
+        ApplyGroupRope(outMod, list);
         return list;
         }
         finally { PerChain = false; }
+    }
+
+    /// <summary>
+    /// Set by Inspect from the head-part records: per hair (its model, lower-case, relative to meshes\), the models of its extra parts.
+    /// A hair split over several NIFs is one hair: the group-rope check judges them together. Null: every NIF is its own hair.
+    /// </summary>
+    public static Dictionary<string, List<string>>? HairParts;
+
+    /// <summary>Hair model to extra-part models, from the head-part index (only hairs that have extra parts).</summary>
+    public static Dictionary<string, List<string>> PartsOf(Dictionary<string, HeadPart> headParts) =>
+        headParts.Values.Where(h => h.ExtraParts.Count > 0).GroupBy(h => HeadPartIndex.Norm(h.Model), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.SelectMany(h => h.ExtraParts).Select(HeadPartIndex.Norm).Distinct(StringComparer.OrdinalIgnoreCase).ToList(), StringComparer.OrdinalIgnoreCase);
+
+    private sealed record Member(string Name, V[] Hv, float[] Npc, bool[] Held);
+
+    /// <summary>What the group-rope check decided per hair (parts table, parts found, which NIF led, gather point, mass, shares, or why it stopped, and any error). Written to the inspect report as GroupLog.</summary>
+    public static readonly List<string> GroupLog = [];
+    /// <summary>Why the head-part records could not be loaded (null: they were).</summary>
+    public static string? HairPartsError;
+
+    private static void Log(string s) { lock (GroupLog) GroupLog.Add(s); }
+
+    /// <summary>Per hair (NIF file name): the head/spine and hold shares of its gathered mass by band of height, as the group check last measured them.</summary>
+    public static readonly Dictionary<string, string> GroupBands = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string Bands(int[] mass, V[] hv, float[] npc, bool[] held, float tieZ) =>
+        string.Join("; ", mass.GroupBy(i => (int)MathF.Floor((tieZ - hv[i].Z) / 4)).OrderBy(g => g.Key)
+            .Select(g => $"{tieZ - 4 * g.Key:0}..{tieZ - 4 * g.Key - 4:0}: {g.Count()}, {g.Average(i => npc[i]):0.00}, {g.Count(i => held[i]) / (float)g.Count():0.00}"));
+
+    /// <summary>
+    /// (9) "group rope": a mass that hangs free from one gathered root (a ponytail) must be a free rope: no head, back or spine weight
+    /// past its root and no short-hair hold on its chains. Judged per hair: the hair's NIF and its extra parts (from the head-part
+    /// records, see <see cref="HairParts"/>; a hairline copy is the same hair) are one mesh. The gather point is measured on the NIF that
+    /// is a gathered mass (<see cref="RegionRigger.GatherTie"/>); the mass is what hangs from it in every NIF of the hair
+    /// (<see cref="RegionRigger.GatheredMass"/>), the way the fix plans it. The finding goes on the hair's own entry, never on a part's.
+    /// </summary>
+    private static void ApplyGroupRope(string outMod, IList<HairCheckResult> results)
+    {
+        string meshes = Path.Combine(outMod, "meshes");
+        var parts = HairParts ?? new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        Log(HairParts == null
+            ? $"group check: no head-part table ({(HairPartsError ?? "not loaded")}): every NIF is judged on its own"
+            : $"group check: head-part table with {HairParts.Count} hair(s) that have extra parts; {results.Count} NIF(s) checked");
+        var asPart = parts.Values.SelectMany(p => p).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string>? byKey = null;
+        string? Find(string key)
+        {
+            byKey ??= Directory.EnumerateFiles(meshes, "*.nif", SearchOption.AllDirectories)
+                .Where(f => !Path.GetRelativePath(meshes, f).StartsWith("SMP Hair Auto" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                .GroupBy(f => HeadPartIndex.Norm(Path.GetRelativePath(meshes, f)), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+            return byKey.GetValueOrDefault(key);
+        }
+        var judged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);        // NIFs that took part in a group judgement
+        void Judge(HairCheckResult r, List<string> keys, bool verbose)
+        {
+            string hair = Path.GetFileName(r.Nif);
+            try
+            {
+                var set = keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var members = new List<Member>();
+                var copies = new List<(string Name, Member M)>();      // hairline copies of a member: judged with it
+                var missing = new List<string>();
+                foreach (var k in keys.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    bool copy = k.EndsWith("hl.nif", StringComparison.OrdinalIgnoreCase) && set.Contains(k[..^6] + ".nif");   // a hairline copy of a member
+                    var file = Find(k);
+                    var m = file == null ? null : LoadMember(outMod, file);
+                    if (m == null) { missing.Add(Path.GetFileName(k)); if (copy) judged.Add(k); continue; }
+                    judged.Add(k);
+                    if (copy) copies.Add((Path.GetFileName(k[..^6] + ".nif"), m)); else members.Add(m);
+                }
+                string listed = $"{hair}: parts in the records [{string.Join(", ", keys.Skip(1).Select(Path.GetFileName))}], loaded [{string.Join(", ", members.Select(m => m.Name))}]" +
+                                (missing.Count > 0 ? $", not in the output or without physics [{string.Join(", ", missing)}]" : "");
+                int lead = members.FindIndex(m => RegionRigger.GatherTie(Enumerable.Range(0, m.Hv.Length).ToArray(), m.Hv) != null);
+                if (lead < 0) { if (verbose) Log(listed + "; no member is a gathered mass: nothing to judge"); return; }
+                var order = new[] { members[lead] }.Concat(members.Where((_, i) => i != lead)).ToList();
+                var hv = order.SelectMany(m => m.Hv).ToArray();
+                if (RegionRigger.GatheredMass(hv, order[0].Hv.Length) is not { } gm) { Log(listed + $"; {order[0].Name} led but no mass was found below its gather point"); return; }
+                var npc = order.SelectMany(m => m.Npc).ToArray();
+                var held = order.SelectMany(m => m.Held).ToArray();
+                // A hairline copy of a member (same surface, same vertex order) counts with it: its weights and its hold are the hair's too.
+                int off = 0;
+                foreach (var m in order)
+                {
+                    foreach (var (name, c) in copies.Where(c => c.Name.Equals(m.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (c.Hv.Length != m.Hv.Length) { Log($"{listed}: copy {c.Name} has {c.Hv.Length} vertices, its hair {m.Hv.Length}: not judged with it"); continue; }
+                        for (int j = 0; j < c.Hv.Length; j++) { held[off + j] |= c.Held[j]; npc[off + j] = MathF.Max(npc[off + j], c.Npc[j]); }
+                    }
+                    off += m.Hv.Length;
+                }
+                var mass = Enumerable.Range(0, hv.Length).Where(i => gm.Mask[i]).ToArray();
+                float bottom = mass.Min(i => hv[i].Z);
+                // The whole mass below the gather point is judged, not only its lower part.
+                var low = mass;
+                string bandsText = Bands(mass, hv, npc, held, gm.TieZ);
+                if (low.Length < GroupMinVerts) { Log(listed + $"; led by {order[0].Name}, gather {gm.TieZ:0.0}, mass {mass.Length}: only {low.Length} vertices (needs {GroupMinVerts})"); return; }
+                float head = low.Average(i => npc[i]);
+                float heldShare = low.Count(i => held[i]) / (float)low.Length;
+                string stats = $"led by {order[0].Name}, gather {gm.TieZ:0.0}, mass {mass.Length} vertices: head/spine {head:0.00}, held {heldShare:0.00}; by band below the gather point (4 units, vertices, head/spine, held) {bandsText}";
+                lock (GroupBands) GroupBands[hair] = bandsText;
+                if (head < GroupHeadShare && heldShare < GroupHeldShare) { Log(listed + "; " + stats + ": clean"); return; }
+                Log(listed + "; " + stats + ": FLAGGED");
+                int at = 0;
+                var inMass = new List<string>();
+                foreach (var m in order) { if (Enumerable.Range(at, m.Hv.Length).Any(i => gm.Mask[i])) inMass.Add(m.Name); at += m.Hv.Length; }
+                r.Findings.Add(new HairFinding
+                {
+                    Check = "9 group rope", Severity = "Problem", Value = Math.Round(Math.Max(head, heldShare), 2),
+                    Detail = $"a mass hanging free from a gathered root (gathered at height {gm.TieZ:0.0}, {gm.TieZ - bottom:0} units long; in {string.Join(", ", inMass)}) " +
+                             (head >= GroupHeadShare ? $"still has {head:P0} head/spine weight over the whole mass" : "") + (head >= GroupHeadShare && heldShare >= GroupHeldShare ? " and " : "") +
+                             (heldShare >= GroupHeldShare ? $"{heldShare:P0} of it moves on chains with the short-hair hold (stiff spring)" : "") +
+                             ": it should be one free-hanging rope with no head, back or spine weight past its root (parts of this hair: " + string.Join(", ", order.Select(m => m.Name)) + ")",
+                });
+                r.Severity = r.Findings.Select(f => f.Severity).OrderBy(Rank).FirstOrDefault() ?? "OK";
+            }
+            catch (Exception ex)
+            {
+                Log($"{hair}: group check failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        var skipped = new List<(HairCheckResult R, string Key)>();
+        foreach (var r in results)
+        {
+            string key = HeadPartIndex.Norm(r.Nif);
+            if (asPart.Contains(key) && !parts.ContainsKey(key)) { skipped.Add((r, key)); continue; }          // a part of another hair: judged with that hair
+            var keys = new List<string> { key };
+            if (parts.TryGetValue(key, out var extra)) keys.AddRange(extra.Where(k => !k.Equals(key, StringComparison.OrdinalIgnoreCase)));
+            Judge(r, keys, verbose: keys.Count > 1);
+        }
+        // A part that did not take part in its hair's judgement (hair not among the results, member not loadable) is judged on its own, as a NIF was before.
+        foreach (var (r, key) in skipped.Where(s => !judged.Contains(s.Key)))
+        {
+            Log($"{Path.GetFileName(r.Nif)}: a part of another hair that was not judged with it: judged on its own");
+            Judge(r, [key], verbose: true);
+        }
+    }
+
+    /// <summary>One NIF of a hair for the group check: the head-space position, non-physics weight and "dominant chain is held" of every vertex skinned to physics bones. Null without an XML or such shapes.</summary>
+    private static Member? LoadMember(string outMod, string file)
+    {
+        using var nif = Nif.Load(file);
+        string xml = XmlOf(file);
+        if (Nif.SmpXmlPath(nif) is { } rf)
+        {
+            string rel = rf.Replace('/', '\\').TrimStart('\\');
+            if (rel.StartsWith(@"Data\", StringComparison.OrdinalIgnoreCase)) rel = rel[5..];
+            string p = Path.Combine(outMod, rel);
+            if (File.Exists(p)) xml = p;
+        }
+        if (!File.Exists(xml)) return null;
+        var held = new HashSet<string>();
+        float curStiff = 0;
+        foreach (var e in (XDocument.Load(xml).Root ?? throw new InvalidOperationException("empty XML")).Elements())
+        {
+            if (e.Name == "generic-constraint-default") curStiff = (float?)e.Element("angularStiffness")?.Attribute("x") ?? 0;
+            else if (e.Name == "constraint-group" && curStiff > 0)
+                foreach (var c in e.Elements("generic-constraint")) held.Add((string)c.Attribute("bodyA")!);
+        }
+        var hv = new List<V>(); var npc = new List<float>(); var isHeld = new List<bool>();
+        using var shapes = nif.GetShapes();
+        foreach (var s in shapes)
+            using (s)
+            {
+                if (!s.IsSkinned()) continue;
+                var names = Nif.BoneNames(nif, s);
+                if (!names.Any(b => b.StartsWith("SMPA"))) continue;
+                var v = Nif.HeadSpaceVerts(nif, s);
+                var wl = Nif.Weights(nif, s);
+                for (int i = 0; i < v.Length; i++)
+                {
+                    var ph = wl[i].Where(x => x.Bone < names.Count && names[x.Bone].StartsWith("SMPA")).ToList();
+                    float phys = ph.Sum(x => x.W);
+                    hv.Add(v[i]); npc.Add(1 - phys);
+                    isHeld.Add(ph.Count > 0 && phys > 0 && held.Contains(names[ph.MaxBy(x => x.W).Bone]));
+                }
+            }
+        return hv.Count == 0 ? null : new Member(Path.GetFileName(file), hv.ToArray(), npc.ToArray(), isHeld.ToArray());
     }
 
     /// <summary>Bones an SMP XML declares.</summary>
@@ -238,6 +425,15 @@ internal static class HairCheck
         float maxSwing = chainDefaults.Select(d => d.Swing).DefaultIfEmpty(0).Max();
         bool spring = chainDefaults.Any(d => d.Stiff > 0);
         var shapesInXml = xml.Elements("per-vertex-shape").Select(e => (string)e.Attribute("name")!).ToList();
+        // Bones of links whose constraint default has a spring: the short-hair hold.
+        var heldBones = new HashSet<string>();
+        float curStiff = 0;
+        foreach (var e in xml.Elements())
+        {
+            if (e.Name == "generic-constraint-default") curStiff = (float?)e.Element("angularStiffness")?.Attribute("x") ?? 0;
+            else if (e.Name == "constraint-group" && curStiff > 0)
+                foreach (var c in e.Elements("generic-constraint")) heldBones.Add((string)c.Attribute("bodyA")!);
+        }
 
         // (2) every dynamic bone reaches a kinematic one through the constraints
         var adj = new Dictionary<string, List<string>>();
@@ -293,6 +489,8 @@ internal static class HairCheck
         int farPieces = 0;
         bool anyStrand = false;
         var embedded = new List<(string Prefix, string Stem, float Share)>();
+        // (9) per vertex of every physics-skinned shape: head-space position, share of its weight on non-physics (NPC) bones, dominant physics bone
+        var allHv = new List<V>(); var allNpc = new List<float>(); var allDom = new List<string>();
         float sag = 0;
         foreach (var s in shapes)
             using (s)
@@ -314,6 +512,7 @@ internal static class HairCheck
                 }
                 string Dom(int i) => names[wl[i].Where(x => Phys(x.Bone)).MaxBy(x => x.W).Bone];
                 var mv = Enumerable.Range(0, hv.Length).Where(i => phys[i] > 0.3f).ToArray();
+                for (int i = 0; i < hv.Length; i++) { allHv.Add(hv[i]); allNpc.Add(1 - phys[i]); allDom.Add(phys[i] > 0 ? Dom(i) : ""); }
 
                 // (1) moving hair inside the head collider
                 if (col != null)
@@ -427,6 +626,7 @@ internal static class HairCheck
         foreach (var g in embedded.GroupBy(e => e.Prefix))
             res.Findings.Add(new HairFinding { Check = "8 embedded rope", Severity = "Problem", Value = Math.Round(g.Max(e => e.Share), 2), Prefix = g.Key, Stems = g.Select(e => e.Stem).Distinct().ToList(),
                 Detail = $"the rope chain of {string.Join(", ", g.Select(e => e.Stem).Distinct())} lies in its own sheet's hair (cards that belong together on two chains): the sheet bends and the two chains pull against each other" });
+        // (9) group rope: judged per hair (the hair and its parts as one mesh) after all NIFs are inspected, see ApplyGroupRope
         // (6) FSMP finds a head part's geometry by its editor ID
         string rel = HeadPartIndex.Norm(Path.Combine("meshes", res.Nif));
         if (edids.TryGetValue(rel, out var ed) && !ed.Any(shapesInXml.Contains))
