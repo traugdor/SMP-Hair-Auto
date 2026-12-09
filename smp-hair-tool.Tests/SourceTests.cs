@@ -17,10 +17,10 @@ public class SourceTests : IDisposable
     /// <summary>Minimal uncompressed SSE (v105) BSA holding the given files.</summary>
     private static void WriteBsa(string path, Dictionary<string, byte[]> files)
     {
-        var folders = files.GroupBy(f => Path.GetDirectoryName(f.Key)!.ToLowerInvariant()).ToList();
+        var folders = files.GroupBy(f => SplitMesh(f.Key).Folder).ToList();
         using var ms = new MemoryStream();
         using var w = new BinaryWriter(ms);
-        int folderNames = folders.Sum(g => g.Key.Length + 1), fileNames = files.Sum(f => Path.GetFileName(f.Key).Length + 1);
+        int folderNames = folders.Sum(g => g.Key.Length + 1), fileNames = files.Sum(f => SplitMesh(f.Key).Name.Length + 1);
         w.Write(Encoding.ASCII.GetBytes("BSA\0")); w.Write(105u); w.Write(36u); w.Write(0x3u);
         w.Write((uint)folders.Count); w.Write((uint)files.Count); w.Write((uint)folderNames); w.Write((uint)fileNames); w.Write((ushort)1); w.Write((ushort)0);
         foreach (var g in folders) { w.Write(0UL); w.Write((uint)g.Count()); w.Write(0u); w.Write(0UL); }
@@ -30,7 +30,7 @@ public class SourceTests : IDisposable
             w.Write((byte)(g.Key.Length + 1)); w.Write(Encoding.ASCII.GetBytes(g.Key)); w.Write((byte)0);
             foreach (var f in g) { w.Write(0UL); w.Write((uint)f.Value.Length); offsetSlots.Add((ms.Position, f.Value)); w.Write(0u); }
         }
-        foreach (var g in folders) foreach (var f in g) { w.Write(Encoding.ASCII.GetBytes(Path.GetFileName(f.Key).ToLowerInvariant())); w.Write((byte)0); }
+        foreach (var g in folders) foreach (var f in g) { w.Write(Encoding.ASCII.GetBytes(SplitMesh(f.Key).Name)); w.Write((byte)0); }
         foreach (var (pos, data) in offsetSlots)
         {
             long at = ms.Position;
@@ -39,6 +39,16 @@ public class SourceTests : IDisposable
             ms.Position = pos; w.Write((uint)at); ms.Position = end;
         }
         File.WriteAllBytes(path, ms.ToArray());
+    }
+
+    /// <summary>
+    /// Splits a BSA entry path into its folder and file name. This helper exists so the tests run on both Windows and
+    /// non-Windows systems (for example Linux): BSA paths use backslashes, and <see cref="Path"/> only splits on those on Windows.
+    /// </summary>
+    private static (string Folder, string Name) SplitMesh(string key)
+    {
+        int i = key.LastIndexOfAny(['\\', '/']);
+        return i < 0 ? ("", key.ToLowerInvariant()) : (key[..i].ToLowerInvariant(), key[(i + 1)..].ToLowerInvariant());
     }
 
     private string Mod(string name, bool withMeshesFolder = true)
@@ -79,6 +89,62 @@ public class SourceTests : IDisposable
         var winner = Assert.Single(copies, n => !n.Overridden);
         Assert.Equal("C Loose", winner.Mod);
         Assert.Equal(looseFile, ColliderBuilder.Winning(src, Mesh[7..]));
+    }
+
+    [Fact]
+    public void PlayableHairOutsideAHairFolder_IsExtractedFromTheArchive_WithItsExtraPart()
+    {
+        string mod = Mod("Odd Hair");
+        WriteBsa(Path.Combine(mod, "Odd.bsa"), new()
+        {
+            [@"meshes\4uplod-m\lute.nif"] = [1, 2, 3],
+            [@"meshes\4uplod-m\lutehl.nif"] = [4, 5, 6],
+            [@"meshes\4uplod-m\notme.nif"] = [7, 8, 9],
+        });
+        EspWriter.Write(Path.Combine(mod, "Odd.esp"), [],
+        [
+            new EspRecord
+            {
+                Type = "HDPT", FormId = 0x801,
+                Subs = [new("EDID", EspWriter.Z("Lute")), new("MODL", EspWriter.Z(@"4uplod-m\Lute.nif")), new("DATA", [1]), new("PNAM", BitConverter.GetBytes(3u)), new("HNAM", BitConverter.GetBytes(0x802u))],
+            },
+            new EspRecord
+            {
+                Type = "HDPT", FormId = 0x802,
+                Subs = [new("EDID", EspWriter.Z("LuteHL")), new("MODL", EspWriter.Z(@"4uplod-m\LuteHL.nif")), new("DATA", [1]), new("PNAM", BitConverter.GetBytes(0u))],
+            },
+        ], light: false, "test", "test");
+        string profiles = Path.Combine(_root, "profiles");
+        Directory.CreateDirectory(Path.Combine(profiles, "T"));
+        File.WriteAllLines(Path.Combine(profiles, "T", "plugins.txt"), ["*Odd.esp"]);
+        // Built directly: ModSource.Open resolves MO2 through %LOCALAPPDATA%, which this machine has, and that is not the fixture.
+        var src = new ModSource
+        {
+            Root = Path.Combine(_root, "mods"), Layout = "mo2", Profile = "T", ProfilesDir = profiles,
+            Mods = [new ModSource.ModEntry("Odd Hair", mod, true, 0)],
+        };
+        var parts = HeadPartIndex.Build(src);
+        var packed = HeadPartIndex.WithExtraParts(parts);
+        Assert.Contains(@"4uplod-m\lute.nif", packed);
+        Assert.Contains(@"4uplod-m\lutehl.nif", packed);
+        Assert.Equal(1, BsaSources.Add(src, new HairMatcher([]), null, progress: false, packed));
+
+        string cache = src.Mods.Single(m => m.Name.StartsWith("[BSA]")).Dir;
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Path.Combine(cache, @"meshes\4uplod-m\lute.nif")));
+        Assert.Equal(new byte[] { 4, 5, 6 }, File.ReadAllBytes(Path.Combine(cache, @"meshes\4uplod-m\lutehl.nif")));
+        Assert.False(File.Exists(Path.Combine(cache, @"meshes\4uplod-m\notme.nif")));
+
+        // The scanner walks a real meshes\ directory. Backslash paths only do that on Windows, which is where the tool runs.
+        if (OperatingSystem.IsWindows())
+        {
+            var report = new HairScanner(new HairMatcher([]), HeadPartIndex.HairModels(parts)).Scan(src, progress: false);
+            Assert.Contains(report.Nifs, n => n.MeshPath.Equals(@"meshes\4uplod-m\lute.nif", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(report.Nifs, n => n.MeshPath.EndsWith("notme.nif", StringComparison.OrdinalIgnoreCase));
+
+            // The baked-hair scan only lists a hair whose mesh exists nowhere. It already finds this one without any hair-name match,
+            // so finding it here as well cannot take a hair off that list.
+            Assert.True(new MeshIndex(src, Path.Combine(_root, "out"), noBsa: false).Has(@"4uplod-m\lute.nif"));
+        }
     }
 
     [Fact]

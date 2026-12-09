@@ -71,6 +71,8 @@ internal sealed class ModSource
     public required List<ModEntry> Mods { get; init; }
     /// <summary>The game's real Data folder (base game plugins and BSAs), when known.</summary>
     public string? GameData { get; set; }
+    /// <summary>Head parts read once while opening the source, so BSA extraction and the scan share one pass over the plugins.</summary>
+    public Dictionary<string, HeadPart>? HeadParts { get; set; }
 
     /// <summary>The active plugin list: the MO2 profile's plugins.txt, else the game's (in AppData, which MO2 also virtualizes).</summary>
     public string? PluginsTxt
@@ -306,7 +308,8 @@ internal static class Mo2ModList
 
 }
 
-internal sealed class HairScanner(HairMatcher matcher)
+/// <param name="headPartHair">Models (lower-case, relative to meshes\) of hair head parts, scanned whatever their path.</param>
+internal sealed class HairScanner(HairMatcher matcher, IReadOnlySet<string>? headPartHair = null)
 {
     public ScanReport Scan(ModSource src, bool progress = true)
     {
@@ -320,7 +323,10 @@ internal sealed class HairScanner(HairMatcher matcher)
                          { RecurseSubdirectories = true, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive }))
                 {
                     string rel = Path.GetRelativePath(meshesDir, nif);
-                    if (matcher.IsHairPath(rel)) work.Add((mod, nif, rel));
+                    // A head-part hit skips the folder-name match, but still refuses baked NPC faces, same as IsHairPath.
+                    bool byHeadPart = headPartHair?.Contains(HeadPartIndex.Norm(rel)) == true
+                        && !rel.Contains("facegendata", StringComparison.OrdinalIgnoreCase);
+                    if (matcher.IsHairPath(rel) || byHeadPart) work.Add((mod, nif, rel));
                 }
 
         var results = new HairNif[work.Count];

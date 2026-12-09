@@ -155,7 +155,8 @@ internal static class BsaSources
         return (h % 1000000).ToString("D6");
     }
 
-    public static int Add(ModSource src, HairMatcher matcher, string? gameData, bool progress)
+    /// <param name="also">Extra meshes (lower-case, relative to meshes\) to extract even when the path matches no hair fragment.</param>
+    public static int Add(ModSource src, HairMatcher matcher, string? gameData, bool progress, IReadOnlySet<string>? also = null)
     {
         var bsas = new List<string>();
         // Under MO2 the game's Data folder is virtual and also shows every enabled mod's archives: those are taken from
@@ -178,7 +179,8 @@ internal static class BsaSources
             {
                 var arc = new BsaArchive(bsa);
                 var hair = arc.Entries.Where(e => e.Path.StartsWith(@"meshes\", StringComparison.OrdinalIgnoreCase)
-                    && e.Path.EndsWith(".nif", StringComparison.OrdinalIgnoreCase) && matcher.IsHairPath(e.Path[7..])).ToList();
+                    && e.Path.EndsWith(".nif", StringComparison.OrdinalIgnoreCase)
+                    && (matcher.IsHairPath(e.Path[7..]) || also?.Contains(HeadPartIndex.Norm(e.Path[7..])) == true)).ToList();
                 if (hair.Count == 0) continue;
                 string dir = Path.Combine(CacheRoot, Path.GetFileNameWithoutExtension(bsa) + "-" + new FileInfo(bsa).Length + "-" + StableHash(Path.GetDirectoryName(bsa)!));
                 foreach (var e in hair)

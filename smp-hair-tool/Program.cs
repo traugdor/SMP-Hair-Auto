@@ -260,15 +260,18 @@ namespace SmpHairTool
             foreach (var skip in o.SkipMods) src.Mods.RemoveAll(m => m.Name.Equals(skip, StringComparison.OrdinalIgnoreCase));
             string? instance = o.DataDir == null && File.Exists(Path.Combine(Path.GetDirectoryName(dir)!, "ModOrganizer.ini")) ? Path.GetDirectoryName(dir) : mo2;
             src.GameData = o.GameData != null ? Path.GetFullPath(o.GameData) : o.DataDir != null ? dir : ModSource.DetectGameData(instance);
+            // Plugins are loose files, so the head-part index is known before any archive is opened. Hair whose folder
+            // name says nothing about hair (HG's 4uplod-M, FreeCC's FreeCCHighPoly) is pulled out of its BSA here.
+            src.HeadParts = HeadPartIndex.Build(src);
             if (withBsa && !o.NoBsa)
-                BsaSources.Add(src, new HairMatcher(o.HairFolders), src.GameData != null && !src.GameData.Equals(dir, StringComparison.OrdinalIgnoreCase) || o.DataDir != null ? src.GameData : null, progress: true);
+                BsaSources.Add(src, new HairMatcher(o.HairFolders), src.GameData != null && !src.GameData.Equals(dir, StringComparison.OrdinalIgnoreCase) || o.DataDir != null ? src.GameData : null, progress: true, HeadPartIndex.WithExtraParts(src.HeadParts));
             return src;
         }
 
         /// <summary>Scan flags for the GUI: head part or hair-like object, converted by this tool, overridden by another copy.</summary>
         internal static void Flag(ScanReport report, ModSource src, string? outMod)
         {
-            var parts = HeadPartIndex.Build(src);
+            var parts = src.HeadParts ?? HeadPartIndex.Build(src);
             var priority = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var m in src.Mods) priority[m.Name] = Math.Max(priority.GetValueOrDefault(m.Name, int.MinValue), m.Priority ?? -1);
             foreach (var n in report.Nifs)
@@ -323,7 +326,8 @@ namespace SmpHairTool
                 }
                 catch (Exception ex) when (ex is JsonException or IOException) { Console.Error.WriteLine("The saved scan could not be read: scanning again."); }
             }
-            var report = new HairScanner(new HairMatcher(o.HairFolders)).Scan(src, progress);
+            var hairModels = HeadPartIndex.HairModels(src.HeadParts ?? HeadPartIndex.Build(src));
+            var report = new HairScanner(new HairMatcher(o.HairFolders), hairModels).Scan(src, progress);
             report.ElapsedSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
             return report;
         }
