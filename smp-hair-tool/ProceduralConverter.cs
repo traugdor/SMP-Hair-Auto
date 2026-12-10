@@ -181,7 +181,7 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                     rig = Plan(pn, BonePrefix(part.MeshRel), regionsAllowed: false, ropeOnly: true);
                     res.Stress.AddRange(rig.Stress.Select(x => x.Named(Path.GetFileName(part.MeshRel))));
                     if (rig.Stress.Any(x => x.Status == "FAIL")) { res.Parts!.Add($"{part.MeshRel}: left alone (stress test failed)"); continue; }
-                    role = rig.Chains.Count > 0 ? $"own rig ({rig.Chains.Count} chains)" : "no physics (" + string.Join("; ", rig.Notes) + ")";
+                    role = rig.Chains.Count > 0 ? $"own rig ({rig.Chains.Count} chains, shared XML)" : "no physics (" + string.Join("; ", rig.Notes) + ")";
                     if (rig.Chains.Count == 0) { res.Parts!.Add($"{part.MeshRel}: {role}"); continue; }
                 }
                 res.Parts!.Add($"{part.MeshRel}: {role}");
@@ -208,14 +208,21 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                     .Concat(HeadPartIndex.EditorIds.GetValueOrDefault(HeadPartIndex.Norm(part.MeshRel)) ?? [])
                     .Distinct().ToList();
             }
-            // A part that duplicates the hair (KS hairline) shares the hair's single XML, as in KS: the hair's XML lists the shapes
-            // of both NIFs, and the part's NIF points at it. Two XMLs with the same bones would be two physics systems on one set of bones.
-            bool SharesHairXml(Part part, Rigged rig) => part.File != target.FullPath && ReferenceEquals(rig.Chains, mainRig.Chains);
-            var sharing = outputs.Where(o => SharesHairXml(o.Part, o.Rig)).ToList();
+            // One XML per hair, as in KS: every NIF of the hair (the hair, its hairline copies and every extra part, whatever rig it got)
+            // points at the owner's XML, and that one XML lists the chains, bones and shapes of all of them. Separate XMLs for the parts
+            // would be separate physics systems, each recreating bones of the others without their defaults and constraints (the hair falls off the head).
+            // The owner is the hair itself, or the first part with physics when the hair has none.
+            var owner = outputs.FirstOrDefault(o => o.Part.File == target.FullPath);
+            if (owner.Nif == null) owner = outputs[0];
+            var ownerPaths = owner.Paths;
+            var sharing = outputs.Where(o => o.Part.File != owner.Part.File).ToList();
+            var allChains = owner.Rig.Chains.Concat(sharing.Where(o => !ReferenceEquals(o.Rig.Chains, owner.Rig.Chains)).SelectMany(o => o.Rig.Chains)).Distinct().ToList();
+            var allLinks = owner.Rig.BundleLinks.Concat(sharing.Where(o => !ReferenceEquals(o.Rig.BundleLinks, owner.Rig.BundleLinks)).SelectMany(o => o.Rig.BundleLinks)).Distinct().ToList();
+            bool ownRigParts = sharing.Any(o => !ReferenceEquals(o.Rig.Chains, owner.Rig.Chains));
             foreach (var (part, nif, rig, paths) in outputs)
             {
-                bool shared = SharesHairXml(part, rig);
-                RigNif(nif, rig.Chains, rig.Plans.ToDictionary(p => p.Shape, p => (Func<int, (string, float)[]>)(i => p.Weights[i])), shared ? mainPaths.XmlRef : paths.XmlRef);
+                bool shared = part.File != owner.Part.File;
+                RigNif(nif, rig.Chains, rig.Plans.ToDictionary(p => p.Shape, p => (Func<int, (string, float)[]>)(i => p.Weights[i])), ownerPaths.XmlRef);
                 var hairShapes = ShapesOf(part, rig);
                 if (!shared) hairShapes = hairShapes.Concat(sharing.SelectMany(o => ShapesOf(o.Part, o.Rig))).Distinct().ToList();
                 // Colliders are separate head parts (added by the plugin); the XML refers to their shapes by name.
@@ -224,12 +231,12 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 // female (or unknown) hair the female one, male hair the male one, unisex hair both.
                 byte sex = HeadPartIndex.Sexes.GetValueOrDefault(HeadPartIndex.Norm(target.MeshPath));
                 bool isMale = (sex & 0x02) != 0, isFemale = (sex & 0x04) != 0 || !isMale;
-                var colliders = collision?.For(mainRig.Chains.Select(ch => ch.Length).DefaultIfEmpty(0).Max())
+                var colliders = collision?.For(allChains.Select(ch => ch.Length).DefaultIfEmpty(0).Max())
                     .Where(c => (isFemale && c.Fits(female: true)) || (isMale && c.Fits(female: false))).ToList();
                 foreach (var c in colliders ?? [])
                 {
                     if (collision == null) { cols.Add(c.Declaration); continue; }
-                    var (g, pw) = HairGlobal(nif, rig, collision);
+                    var (g, pw) = HairGlobalAll(outputs.Select(o => (o.Nif, o.Rig)), collision);
                     string why = "";
                     // The head and neck collider is the same for every hair (fixed margin; hair that starts inside it has its physics
                     // weight cleared instead); body colliders: up to their default margin, lower where moving hair rests close to them.
@@ -242,15 +249,15 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 Nif.Save(nif, paths.Nif + Partial);
                 pending.Add(paths.Nif);
                 // Group plan: a part that now shares the hair's XML no longer needs the XML its first conversion wrote for it.
-                if (shared && GroupPlan && !paths.Xml.Equals(mainPaths.Xml, StringComparison.OrdinalIgnoreCase) && File.Exists(paths.Xml)) orphans.Add(paths.Xml);
+                if (shared && !paths.Xml.Equals(ownerPaths.Xml, StringComparison.OrdinalIgnoreCase) && File.Exists(paths.Xml)) orphans.Add(paths.Xml);
                 if (shared) { res.Outputs.Add(paths.Nif); res.RestPoseMaxError = Math.Max(res.RestPoseMaxError ?? 0, Math.Round(Validator.RestPose(paths.Nif + Partial).Max, 5)); continue; }
-                var chainBones = rig.Chains.SelectMany(ch => ch.Bones).ToHashSet();
+                var chainBones = allChains.SelectMany(ch => ch.Bones).ToHashSet();
                 var anchors = AllSkinBones(nif).Concat(sharing.SelectMany(o => AllSkinBones(o.Nif))).Concat(colliders?.SelectMany(c => c.Bones) ?? []).Distinct()
                     .Where(b => !chainBones.Contains(b)).ToList();
                 // Braids and ponytails are thick: give the hair a small margin of its own when no rope vertex starts within the
                 // colliders' margins plus that much at rest (so nothing is pushed out or jitters at rest).
                 float hairMargin = 0;
-                var clear = rig.Plans.Where(p => p.RopeClear != null).SelectMany(p => p.RopeClear!).ToArray();
+                var clear = outputs.SelectMany(o => o.Rig.Plans).Where(p => p.RopeClear != null).SelectMany(p => p.RopeClear!).ToArray();
                 if (clear.Length > 0)
                 {
                     float hm = cols.Where(c => c.Tag == CollisionSetup.HeadTag).Select(c => c.Margin).DefaultIfEmpty(0).Max();
@@ -261,8 +268,8 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 }
                 // Short hair holds its shape (springs back to the rest pose): the hair's own mesh and its copies (hairlines), not
                 // pieces attached to another hair as extra parts (braids, buns), which keep their physics.
-                bool hold = ReferenceEquals(rig.Chains, mainRig.Chains) && mainRig.Strand && !IsExtraPart(target.MeshPath);
-                var xml = ProcXml.Build(rig.Chains, hairShapes, cols, anchors, Path.GetFileName(part.MeshRel), bundleLinks: rig.BundleLinks, hairMargin: hairMargin, holdShape: hold, holdPerChain: GroupPlan);
+                bool hold = ReferenceEquals(owner.Rig.Chains, mainRig.Chains) && mainRig.Strand && !IsExtraPart(target.MeshPath);
+                var xml = ProcXml.Build(allChains, hairShapes, cols, anchors, Path.GetFileName(part.MeshRel), bundleLinks: allLinks, hairMargin: hairMargin, holdShape: hold, holdPerChain: GroupPlan || ownRigParts);
                 Directory.CreateDirectory(Path.GetDirectoryName(paths.Xml)!);
                 xml.Save(paths.Xml + Partial);
                 pending.Add(paths.Xml);
@@ -270,15 +277,13 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 double err = Validator.RestPose(paths.Nif + Partial).Max;
                 res.RestPoseMaxError = Math.Max(res.RestPoseMaxError ?? 0, Math.Round(err, 5));
                 res.Outputs.Add(paths.Nif);
-                if (part.File == target.FullPath)
                 {
                     res.Output = paths.Nif; res.Xml = paths.Xml; res.XmlRef = paths.XmlRef; res.ShapeNames = hairShapes;
-                    res.AddedBones = rig.Chains.SelectMany(c => c.Bones).ToList();
-                    res.Chains = rig.Chains.Select(ChainInfo.From).ToList();
+                    res.AddedBones = allChains.SelectMany(c => c.Bones).ToList();
+                    res.Chains = allChains.Select(ChainInfo.From).ToList();
                     res.Colliders = cols.Select(c => c.Shape).ToList();
                     res.ColliderParts = colliders ?? [];
                 }
-                else res.PartXmls.Add(paths.Xml);
             }
             foreach (var f in pending) { BeforeCommit?.Invoke(target, f); File.Move(f + Partial, f, overwrite: true); res.Written.Add(f); }
             pending.Clear();
@@ -767,6 +772,14 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         }
         foreach (var s in shapes) s.Dispose();
         return (verts.ToArray(), phys.ToArray());
+    }
+
+    /// <summary>The hair vertices of every NIF of the hair together (the collider margins fit the whole hair, parts included).</summary>
+    private static (Vector3[] Verts, float[] Phys) HairGlobalAll(IEnumerable<(NifFile Nif, Rigged Rig)> all, CollisionSetup collision)
+    {
+        var v = new List<Vector3>(); var w = new List<float>();
+        foreach (var (n, r) in all) { var (g, pw) = HairGlobal(n, r, collision); v.AddRange(g); w.AddRange(pw); }
+        return (v.ToArray(), w.ToArray());
     }
 
     /// <summary>Every bone any shape in the NIF is skinned to (hair and colliders).</summary>
