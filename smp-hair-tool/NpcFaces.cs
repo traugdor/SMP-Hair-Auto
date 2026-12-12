@@ -4,12 +4,25 @@ namespace SmpHairTool;
 
 /// <summary>One NPC in the face report.</summary>
 internal sealed record NpcFaceEntry(string Npc, string Origin, string LocalId, string Status, string Detail, List<string> Hairs,
-                                    string? SourceFace, string? SourceMod, string? Output, List<string> Shapes);
+                                    string? SourceFace, string? SourceMod, string? Output, List<string> Shapes)
+{
+    /// <summary>Diagnostics: the plugin whose copy of the NPC record the pass used (the last in load order holding it).</summary>
+    public string? Winner { get; init; }
+    /// <summary>Diagnostics: every plugin holding a copy of the NPC record, in load order, with that copy's head parts.</summary>
+    public List<NpcCopy> Copies { get; init; } = [];
+}
+
+/// <summary>One plugin's copy of an NPC record; head parts by editor ID, or "plugin:form ID" when the record was not read.</summary>
+internal sealed record NpcCopy(string Plugin, List<string> HeadParts);
+
+internal sealed record PluginStat(string Plugin, string State, int Masters, int Hdpt, int HairHdpt, int Npc, int NpcWon, string Path);
 
 internal sealed class NpcFaceReport
 {
     public List<NpcFaceEntry> Entries { get; } = [];
     public List<string> Notes { get; } = [];
+    /// <summary>Diagnostics: what the pass read from every plugin of the load order (found, records read, NPC records it wins).</summary>
+    public List<PluginStat> Plugins { get; } = [];
     /// <summary>Hair records worn only by NPCs whose faces were patched: the plugin gives them the colliders.</summary>
     public HashSet<(string, uint)> SafeHairs { get; } = [];
     public int Patched => Entries.Count(e => e.Status == "patched");
@@ -111,14 +124,18 @@ internal static class NpcFaces
         var order = HairPlugin.LoadOrder(src); var files = HairPlugin.PluginFiles(src);
         var hdpt = new Dictionary<(string, uint), Hdpt>();
         var npcs = new Dictionary<(string, uint), Npc>();
+        var npcWinner = new Dictionary<(string, uint), string>();     // diagnostics: NPC record -> the plugin whose copy the pass kept
+        var npcCopies = new Dictionary<(string, uint), List<(string Plugin, List<(string, uint)> Parts)>>();     // diagnostics: every copy, in load order
         var allWorn = new HashSet<(string, uint)>();     // head parts listed by ANY NPC_ record (the plugin builder leaves those alone)
         foreach (var name in HairPlugin.Implicit.Concat(order).Distinct(StringComparer.OrdinalIgnoreCase)
                      .Where(n => !n.Equals(HairPlugin.PluginName, StringComparison.OrdinalIgnoreCase)))
         {
-            if (!files.TryGetValue(name, out var path)) continue;
+            if (!files.TryGetValue(name, out var path)) { report.Plugins.Add(new PluginStat(name, "not found in the game Data folder or any enabled mod", 0, 0, 0, 0, 0, "")); continue; }
             EspFile f;
             try { f = EspFile.Read(path, "HDPT", "NPC_"); }
-            catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException) { report.Notes.Add($"could not read {name}: {ex.Message}"); continue; }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException) { report.Notes.Add($"could not read {name}: {ex.Message}"); report.Plugins.Add(new PluginStat(name, "read failed: " + ex.Message, 0, 0, 0, 0, 0, path)); continue; }
+            report.Plugins.Add(new PluginStat(name, "read", f.Masters.Count, f.Records.Count(x => x.Type == "HDPT"), f.Records.Count(x => x.Type == "HDPT" && x.Subs.Any(q => q.Type == "PNAM" && q.Data.Length == 1 && q.Data[0] == 3)), f.Records.Count(x => x.Type == "NPC_"), 0, path));
+            foreach (var r0 in f.Records.Where(x => x.Type == "NPC_")) npcWinner[(f.Owner(r0.FormId).ToLowerInvariant(), r0.FormId & 0xFFFFFF)] = name;
             foreach (var r in f.Records)
             {
                 var key = (f.Owner(r.FormId).ToLowerInvariant(), r.FormId & 0xFFFFFF);
@@ -134,6 +151,8 @@ internal static class NpcFaces
                 {
                     var parts = r.Subs.Where(s => s.Type == "PNAM" && s.Data.Length == 4).Select(s => (f.Owner(s.U32).ToLowerInvariant(), s.U32 & 0xFFFFFF)).ToList();
                     allWorn.UnionWith(parts);
+                    if (!npcCopies.TryGetValue(key, out var copies)) npcCopies[key] = copies = [];
+                    copies.Add((name, parts));
                     var acbs = r.Subs.FirstOrDefault(s => s.Type == "ACBS"); var tplt = r.Subs.FirstOrDefault(s => s.Type == "TPLT");
                     bool traits = tplt is { Data.Length: >= 4 } && acbs is { Data.Length: >= 20 } && (BitConverter.ToUInt16(acbs.Data, 18) & 1) != 0 && tplt.U32 != 0;
                     // A localized plugin keeps a 4-byte string ID here instead of the name.
@@ -147,6 +166,11 @@ internal static class NpcFaces
                 }
             }
         }
+        foreach (var g in npcWinner.GroupBy(kv => kv.Value, StringComparer.OrdinalIgnoreCase))
+        {
+            int i = report.Plugins.FindIndex(p => p.Plugin.Equals(g.Key, StringComparison.OrdinalIgnoreCase));
+            if (i >= 0) report.Plugins[i] = report.Plugins[i] with { NpcWon = g.Count() };
+        }
         // Extra parts of a worn head part (a hairline): the plugin never adds colliders to them, so their faces carry physics only.
         var wornExtras = allWorn.Where(hdpt.ContainsKey).SelectMany(k => hdpt[k].Extras).ToHashSet();
         var hdptModel = hdpt.Values.GroupBy(h => h.Edid, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last().Model, StringComparer.OrdinalIgnoreCase);
@@ -156,7 +180,7 @@ internal static class NpcFaces
         {
             Conv = outMod, HdptModel = hdptModel, HdptType = hdptType,
             FindMesh = rel => faceFinder.FindMesh(rel, stage),
-            FindFile = rel => faceFinder.FindFile(rel),
+            FindFile = rel => faceFinder.FindFile(rel, stage),
         };
 
         List<ColliderBuilder.ColliderNif> Wanted((string, uint) k) => hdpt.TryGetValue(k, out var hh) && wanted.TryGetValue(HeadPartIndex.Norm(hh.Model), out var l) ? l : [];
@@ -321,6 +345,17 @@ internal static class NpcFaces
         foreach (var s in staged.Where(s => droppedWhy.ContainsKey(s.Npc)))
             report.Entries.Add(s.Entry with { Status = "skipped", Detail = droppedWhy[s.Npc], Output = null });
         foreach (var s in committed) report.Entries.Add(s.Entry);
+        string PartName((string, uint) k) => hdpt.TryGetValue(k, out var h) ? h.Edid : $"{k.Item1}:{k.Item2:X6}";
+        for (int i = 0; i < report.Entries.Count; i++)
+        {
+            var e = report.Entries[i];
+            var key = (e.Origin.ToLowerInvariant(), Convert.ToUInt32(e.LocalId, 16));
+            report.Entries[i] = e with
+            {
+                Winner = npcWinner.GetValueOrDefault(key),
+                Copies = npcCopies.TryGetValue(key, out var c) ? c.Select(x => new NpcCopy(x.Plugin, x.Parts.Select(PartName).ToList())).ToList() : [],
+            };
+        }
 
         // ---- 3b. wigs: every NPC whose face was NOT patched (templated, shared hair record, no baked face, ...) gets its own record's
         // converted hair as a wig, except the ones whose face already has SMP.
@@ -404,6 +439,12 @@ internal static class NpcFaces
 
         // ---- 5. notes
         var mods = report.Entries.Where(e => e.Status == "patched" && e.SourceMod != null).Select(e => e.SourceMod!).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList();
+        // A loose face in overwrite beats every mod, the output mod included.
+        var shadowed = report.Entries.Where(e => e.Status == "patched" && e.SourceFace != null && src.Overwrite != null
+            && e.SourceFace.StartsWith(src.Overwrite + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)).Select(e => e.Npc).ToList();
+        if (shadowed.Count > 0)
+            report.Notes.Add($"{shadowed.Count} patched face(s) will NOT load while the originals stay in MO2's overwrite folder (it wins over every mod): move those face files into a mod. NPCs: {string.Join(", ", shadowed)}.");
+        mods.Remove(ModSource.OverwriteName);
         if (mods.Count > 0)
             report.Notes.Add($"The patched faces replace the originals only when the output mod \"{Path.GetFileName(outMod)}\" is BELOW (higher priority than) the mods they come from: {string.Join(", ", mods)}.");
 
@@ -438,8 +479,9 @@ internal static class NpcFaces
     }
 
     /// <summary>
-    /// Finds an NPC's baked face: loose files of the enabled mods by priority (highest wins), then the BSA archives of the mods and of the
-    /// game's Data folder. The output mod is never a source (the mod folders the scan skips include it).
+    /// Finds the file the game would load, for an NPC's baked face and the meshes and XMLs its patch needs: loose files (overwrite, then the
+    /// enabled mods by priority, then the Data folder) beat archives, and among archives the one the game loads last wins. The output mod
+    /// is never a source (the mod folders the scan skips include it).
     /// </summary>
     internal sealed class FaceFinder
     {
@@ -451,76 +493,115 @@ internal static class NpcFaces
         public (string Path, string Mod)? Find(string origin, string fileName, string stage)
         {
             string rel = Path.Combine("meshes", "actors", "character", "facegendata", "facegeom", origin, fileName);
-            foreach (var m in _src.Mods.Where(m => m.Enabled != false && !Path.GetFullPath(m.Dir).Equals(_out, StringComparison.OrdinalIgnoreCase))
-                                       .OrderByDescending(m => m.Priority ?? -1))
-            {
-                string p = Path.Combine(m.Dir, rel);
-                if (File.Exists(p)) return (p, m.Name);
-            }
+            if (Loose(rel) is { } loose) return loose;
             _bsa ??= IndexArchives();
-            string key = (@"meshes\actors\character\facegendata\facegeom\" + origin + "\\" + fileName).ToLowerInvariant();
-            if (_bsa.TryGetValue(key, out var hit))
-            {
-                string dest = Path.Combine(stage, "src", origin, fileName);
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.WriteAllBytes(dest, hit.Bsa.Read(hit.Entry));
-                return (dest, hit.Where);
-            }
-            return null;
+            if (!_bsa.TryGetValue(rel, out var hit)) return null;
+            return (Extract(hit, Path.Combine(stage, "src", origin, fileName)), hit.Where);
         }
 
-        /// <summary>A mesh by its path relative to meshes\: loose files of the enabled mods by priority, then the game's Data folder, then the archives. Archive files are extracted into the staging folder.</summary>
-        public string? FindMesh(string relFromMeshes, string stage)
+        /// <summary>A mesh by its path relative to meshes\. Archive files are extracted into the staging folder.</summary>
+        public string? FindMesh(string relFromMeshes, string stage) => FindFile(Path.Combine("meshes", relFromMeshes), stage);
+
+        /// <summary>A file by its path relative to the game's Data folder (a mesh, an SMP XML).</summary>
+        public string? FindFile(string relFromData, string stage)
         {
-            string rel = Path.Combine("meshes", relFromMeshes);
-            foreach (var m in _src.Mods.Where(m => m.Enabled != false && !Path.GetFullPath(m.Dir).Equals(_out, StringComparison.OrdinalIgnoreCase))
-                                       .OrderByDescending(m => m.Priority ?? -1))
-            {
-                string p = Path.Combine(m.Dir, rel);
-                if (File.Exists(p)) return p;
-            }
-            if (_src.GameData != null) { string p = Path.Combine(_src.GameData, rel); if (File.Exists(p)) return p; }
+            if (Loose(relFromData) is { } loose) return loose.Path;
             _bsa ??= IndexArchives();
-            if (_bsa.TryGetValue(rel.ToLowerInvariant(), out var hit))
-            {
-                string dest = Path.Combine(stage, "src", "meshes", relFromMeshes);
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.WriteAllBytes(dest, hit.Bsa.Read(hit.Entry));
-                return dest;
-            }
-            return null;
+            return _bsa.TryGetValue(relFromData, out var hit) ? Extract(hit, Path.Combine(stage, "src", relFromData)) : null;
         }
 
-        /// <summary>A loose file by its path relative to the game's Data folder (an SMP XML): the enabled mods by priority, then the Data folder.</summary>
-        public string? FindFile(string relFromData)
+        private static string Extract((BsaArchive Bsa, BsaArchive.Entry Entry, string Where) hit, string dest)
         {
-            foreach (var m in _src.Mods.Where(m => m.Enabled != false && !Path.GetFullPath(m.Dir).Equals(_out, StringComparison.OrdinalIgnoreCase))
-                                       .OrderByDescending(m => m.Priority ?? -1))
-            {
-                string p = Path.Combine(m.Dir, relFromData);
-                if (File.Exists(p)) return p;
-            }
-            if (_src.GameData != null) { string p = Path.Combine(_src.GameData, relFromData); if (File.Exists(p)) return p; }
-            return null;
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.WriteAllBytes(dest, hit.Bsa.Read(hit.Entry));
+            return dest;
         }
+
+        private IEnumerable<(string Dir, string Name)> Folders() =>
+            _src.Content().Where(c => !Path.GetFullPath(c.Dir).Equals(_out, StringComparison.OrdinalIgnoreCase));
+
+        private (string Path, string Mod)? Loose(string rel)
+        {
+            foreach (var (dir, name) in Folders().Reverse())
+            {
+                string p = Path.Combine(dir, rel);
+                if (File.Exists(p)) return (p, name);
+            }
+            if (_src.GameData == null) return null;
+            string data = Path.Combine(_src.GameData, rel);
+            // Under MO2 the Data folder also shows the output mod: a file identical to ours is our own, not a source.
+            return File.Exists(data) && !SameFile(data, Path.Combine(_out, rel)) ? (data, "game Data folder") : null;
+        }
+
+        private static bool SameFile(string a, string b) =>
+            File.Exists(b) && new FileInfo(a).Length == new FileInfo(b).Length && File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
 
         private Dictionary<string, (BsaArchive, BsaArchive.Entry, string)> IndexArchives()
         {
             var map = new Dictionary<string, (BsaArchive, BsaArchive.Entry, string)>(StringComparer.OrdinalIgnoreCase);
-            var archives = new List<(string File, string Where)>();
-            foreach (var m in _src.Mods.Where(m => m.Enabled != false && !Path.GetFullPath(m.Dir).Equals(_out, StringComparison.OrdinalIgnoreCase)).OrderByDescending(m => m.Priority ?? -1))
-                foreach (var b in Directory.EnumerateFiles(m.Dir, "*.bsa")) archives.Add((b, m.Name));
-            if (_src.GameData != null && Directory.Exists(_src.GameData))
-                foreach (var b in Directory.EnumerateFiles(_src.GameData, "*.bsa").OrderBy(b => b, StringComparer.OrdinalIgnoreCase)) archives.Add((b, "game archive " + Path.GetFileName(b)));
-            foreach (var (file, where) in archives)
+            foreach (var (file, where) in LoadedArchives().AsEnumerable().Reverse())
             {
                 BsaArchive bsa;
                 try { bsa = new BsaArchive(file); } catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException) { continue; }
                 foreach (var e in bsa.Entries)
-                    if (e.Path.StartsWith(@"meshes\actors\character\", StringComparison.OrdinalIgnoreCase))
-                        map.TryAdd(e.Path.ToLowerInvariant(), (bsa, e, where));
+                    if (e.Path.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+                        || e.Path.StartsWith(@"meshes\", StringComparison.OrdinalIgnoreCase) && e.Path.EndsWith(".nif", StringComparison.OrdinalIgnoreCase))
+                        map.TryAdd(e.Path, (bsa, e, where));
             }
             return map;
+        }
+
+        /// <summary>
+        /// The archives the game loads, first loaded first: the ones its INI files list (and the base game's "Skyrim - " ones), then
+        /// each active plugin's "Name.bsa" and "Name - Textures.bsa" in plugin load order. Any other archive is not loaded.
+        /// </summary>
+        private List<(string File, string Where)> LoadedArchives()
+        {
+            // By file name, as the game sees them: a higher-priority folder's archive replaces a lower one of the same name.
+            var present = new Dictionary<string, (string File, string Where)>(StringComparer.OrdinalIgnoreCase);
+            if (_src.GameData != null && Directory.Exists(_src.GameData))
+                foreach (var b in Directory.EnumerateFiles(_src.GameData, "*.bsa")) present[Path.GetFileName(b)] = (b, "game archive " + Path.GetFileName(b));
+            foreach (var (dir, name) in Folders())
+                foreach (var b in Directory.EnumerateFiles(dir, "*.bsa")) present[Path.GetFileName(b)] = (b, name);
+
+            var names = IniArchives().Concat(present.Keys.Where(n => n.StartsWith("Skyrim - ", StringComparison.OrdinalIgnoreCase))
+                .Order(StringComparer.OrdinalIgnoreCase)).ToList();
+            foreach (var plugin in HairPlugin.Implicit.Concat(CreationClub()).Concat(HairPlugin.LoadOrder(_src)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                string stem = Path.GetFileNameWithoutExtension(plugin);
+                names.Add(stem + ".bsa");
+                names.Add(stem + " - Textures.bsa");
+            }
+            var loaded = new List<(string, string)>();
+            foreach (var n in names.Distinct(StringComparer.OrdinalIgnoreCase))
+                if (present.TryGetValue(n, out var a)) loaded.Add(a);
+            return loaded;
+        }
+
+        /// <summary>Plugins the game always loads that plugins.txt leaves out (Skyrim.ccc, next to the Data folder).</summary>
+        private IEnumerable<string> CreationClub()
+        {
+            if (_src.GameData == null || Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(_src.GameData)) is not { } game) return [];
+            string ccc = Path.Combine(game, "Skyrim.ccc");
+            return File.Exists(ccc) ? File.ReadAllLines(ccc).Select(l => l.Trim()).Where(l => l.Length > 0) : [];
+        }
+
+        /// <summary>sResourceArchiveList and sResourceArchiveList2, from the MO2 profile's INIs, else the game's in My Games.</summary>
+        private List<string> IniArchives()
+        {
+            string[] files = ["Skyrim.ini", "SkyrimCustom.ini"];
+            var dirs = new List<string>();
+            if (_src.Profile != null) dirs.Add(Path.Combine(_src.ProfilesDir ?? Path.Combine(Path.GetDirectoryName(_src.Root)!, "profiles"), _src.Profile));
+            dirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "My Games", "Skyrim Special Edition"));
+            var dir = dirs.FirstOrDefault(d => files.Any(f => File.Exists(Path.Combine(d, f))));
+            var lists = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (dir != null)
+                foreach (var f in files.Select(f => Path.Combine(dir, f)).Where(File.Exists))
+                    foreach (var line in File.ReadLines(f))
+                        if (line.Split('=', 2) is [var k, var v] && k.Trim().StartsWith("sResourceArchiveList", StringComparison.OrdinalIgnoreCase))
+                            lists[k.Trim()] = v;
+            return lists.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .SelectMany(kv => kv.Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToList();
         }
     }
 }

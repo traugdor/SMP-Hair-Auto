@@ -64,11 +64,11 @@ internal static class HeadPartIndex
     public const byte HairType = 3;
 
     /// <summary>
-    /// Models (as in <see cref="Build"/>'s keys) of playable hair head parts, so hair in folders without "hair" in their
-    /// path (HG Hairdos' "4uplod-M", FreeCC's "FreeCCHighPoly") is scanned too. Their extra parts follow via the record.
+    /// Models (as in <see cref="Build"/>'s keys) of every hair head part, playable or not (NPC-only hairs), so hair in folders
+    /// without "hair" in their path (HG Hairdos' "4uplod-M", FreeCC's "FreeCCHighPoly") is scanned too.
     /// </summary>
     public static HashSet<string> HairModels(Dictionary<string, HeadPart> parts) =>
-        parts.Values.Where(p => p.Type == HairType && (p.Flags & 0x01) != 0).Select(p => p.Model)
+        parts.Values.Where(p => p.Type == HairType).Select(p => p.Model)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -79,7 +79,7 @@ internal static class HeadPartIndex
     {
         var models = HairModels(parts);
         foreach (var p in parts.Values)
-            if (p.Type == HairType && (p.Flags & 0x01) != 0)
+            if (p.Type == HairType)
                 foreach (var extra in p.ExtraParts)
                     if (extra.Length > 0) models.Add(extra);
         return models;
@@ -92,16 +92,10 @@ internal static class HeadPartIndex
         return m.ToLowerInvariant();
     }
 
-    /// <summary>Plugins listed as active ('*') in the MO2 profile's plugins.txt, found in enabled mods.</summary>
+    /// <summary>Plugins listed as active ('*') in the MO2 profile's plugins.txt, found by <see cref="HairPlugin.PluginFiles"/>.</summary>
     private static IEnumerable<string> ActivePlugins(ModSource src)
     {
-        static bool IsPlugin(string f) => f.EndsWith(".esp", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".esm", StringComparison.OrdinalIgnoreCase) ||
-                                          f.EndsWith(".esl", StringComparison.OrdinalIgnoreCase);
-        // The game's own Data folder first (base game masters), then the mods; a later copy wins.
-        var dirs = (src.GameData != null && Directory.Exists(src.GameData) ? [src.GameData] : Array.Empty<string>()).Concat(src.Mods.Select(m => m.Dir));
-        var files = dirs.SelectMany(d => Directory.EnumerateFiles(d).Where(IsPlugin))
-            .GroupBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.Last(), StringComparer.OrdinalIgnoreCase);
+        var files = HairPlugin.PluginFiles(src);
         HashSet<string>? active = null;
         if (src.PluginsTxt is { } pt)
             active = File.ReadAllLines(pt).Where(l => l.StartsWith('*')).Select(l => l[1..].Trim())

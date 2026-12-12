@@ -90,8 +90,7 @@ internal sealed class MeshIndex
     public MeshIndex(ModSource src, string outMod, bool noBsa)
     {
         string outFull = Path.GetFullPath(outMod);
-        var mods = src.Mods.Where(m => m.Enabled != false && !Path.GetFullPath(m.Dir).Equals(outFull, StringComparison.OrdinalIgnoreCase)).OrderByDescending(m => m.Priority ?? -1).ToList();
-        _roots.AddRange(mods.Select(m => m.Dir));
+        _roots.AddRange(src.Content().Reverse().Select(c => c.Dir).Where(d => !Path.GetFullPath(d).Equals(outFull, StringComparison.OrdinalIgnoreCase)));
         if (src.GameData != null && Directory.Exists(src.GameData)) _roots.Add(src.GameData);
         if (noBsa) return;
         var archives = new List<string>();

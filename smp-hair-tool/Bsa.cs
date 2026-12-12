@@ -161,13 +161,14 @@ internal static class BsaSources
         var bsas = new List<string>();
         // Under MO2 the game's Data folder is virtual and also shows every enabled mod's archives: those are taken from
         // their mod (with its priority), not from Data.
-        var inMods = src.Mods.Where(m => m.Enabled != false).SelectMany(m => Directory.EnumerateFiles(m.Dir, "*.bsa")).Select(Path.GetFileName)
+        var mods = src.Mods.Concat(src.PluginOnlyMods).Where(m => m.Enabled != false).ToList();
+        var inMods = mods.SelectMany(m => Directory.EnumerateFiles(m.Dir, "*.bsa")).Select(Path.GetFileName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (gameData != null && Directory.Exists(gameData))
             bsas.AddRange(Directory.EnumerateFiles(gameData, "*.bsa").Where(f => !inMods.Contains(Path.GetFileName(f))).Order(StringComparer.OrdinalIgnoreCase));
         // In MO2 priority order, lowest first: a BSA from a higher-priority mod wins over the same mesh in a lower one,
         // and every BSA stays below every loose file.
-        foreach (var m in src.Mods.Where(m => m.Enabled != false).OrderBy(m => m.Priority ?? -1).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase))
+        foreach (var m in mods.OrderBy(m => m.Priority ?? -1).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase))
             bsas.AddRange(Directory.EnumerateFiles(m.Dir, "*.bsa").Order(StringComparer.OrdinalIgnoreCase));
         bsas = bsas.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         int added = 0;

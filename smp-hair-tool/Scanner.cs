@@ -69,6 +69,20 @@ internal sealed class ModSource
     public string? ProfilesDir { get; init; }
     /// <summary>Mods in scan order; Priority is higher-wins (MO2 left pane order), null when unknown.</summary>
     public required List<ModEntry> Mods { get; init; }
+    /// <summary>Mod folders without a meshes folder. Nothing to scan in them, but their plugins count.</summary>
+    public List<ModEntry> PluginOnlyMods { get; init; } = [];
+    /// <summary>MO2's overwrite folder, which wins over every mod, or null outside MO2. Not scanned for hair.</summary>
+    public string? Overwrite { get; init; }
+
+    /// <summary>Every folder the game gets files from besides its Data folder, lowest priority first: the enabled mods, then overwrite.</summary>
+    public IEnumerable<(string Dir, string Name)> Content()
+    {
+        var mods = Mods.Concat(PluginOnlyMods).Where(m => m.Enabled != false)
+            .OrderBy(m => m.Priority ?? -1).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).Select(m => (m.Dir, m.Name));
+        return Overwrite != null && Directory.Exists(Overwrite) ? mods.Append((Overwrite, OverwriteName)) : mods;
+    }
+
+    public const string OverwriteName = "overwrite";
     /// <summary>The game's real Data folder (base game plugins and BSAs), when known.</summary>
     public string? GameData { get; set; }
     /// <summary>Head parts read once while opening the source, so BSA extraction and the scan share one pass over the plugins.</summary>
@@ -175,11 +189,12 @@ internal sealed class ModSource
             return new ModSource { Root = root, Layout = "single-mod", Mods = [new(Path.GetFileName(root), root, null, null)] };
 
         bool vortex = File.Exists(Path.Combine(root, "__vortex_staging_folder"));
-        var dirs = Directory.EnumerateDirectories(root).Where(HasMeshes)
+        var all = Directory.EnumerateDirectories(root)
             .Where(d => !File.Exists(Path.Combine(d, OutputMarker))
                         && !Path.GetFileName(d).Equals(skipModNamed, StringComparison.OrdinalIgnoreCase)
                         && !Path.GetFileName(d).Equals(DefaultOutputModName, StringComparison.OrdinalIgnoreCase))
-            .ToList();
+            .ToLookup(HasMeshes);
+        var dirs = all[true].ToList();
 
         if (vortex)
         {
@@ -189,6 +204,7 @@ internal sealed class ModSource
             {
                 Root = root, Layout = "vortex-staging",
                 Mods = dirs.Select(d => new ModEntry(Path.GetFileName(d), d, null, null)).ToList(),
+                PluginOnlyMods = all[false].Select(d => new ModEntry(Path.GetFileName(d), d, null, null)).ToList(),
             };
         }
 
@@ -200,17 +216,26 @@ internal sealed class ModSource
                 $"'{profile ?? inst.SelectedProfile ?? "(none selected)"}' in {inst.ProfilesDir}" + (inst.Ini != null ? $" (from {inst.Ini})" : " (no ModOrganizer.ini matched this mods folder)") +
                 ". Start the tool from MO2, or pass --profile <name>.");
 
-        var mods = new List<ModEntry>();
-        foreach (var d in dirs)
+        List<ModEntry> Entries(IEnumerable<string> folders)
         {
-            string name = Path.GetFileName(d);
-            bool? enabled = null; int? prio = null;
-            if (modlist != null && modlist.TryGetValue(name, out var e)) { enabled = e.Enabled; prio = e.Priority; }
-            else if (modlist != null) enabled = false; // present on disk but not in the profile
-            if (enabledOnly && enabled != true) continue;
-            mods.Add(new ModEntry(name, d, enabled, prio));
+            var list = new List<ModEntry>();
+            foreach (var d in folders)
+            {
+                string name = Path.GetFileName(d);
+                bool? enabled = null; int? prio = null;
+                if (modlist != null && modlist.TryGetValue(name, out var e)) { enabled = e.Enabled; prio = e.Priority; }
+                else if (modlist != null) enabled = false; // present on disk but not in the profile
+                if (enabledOnly && enabled != true) continue;
+                list.Add(new ModEntry(name, d, enabled, prio));
+            }
+            return list;
         }
-        return new ModSource { Root = root, Layout = modlist != null ? "mo2" : "mod-folders", Profile = profName, ProfilesDir = inst.ProfilesDir, Mods = mods };
+        return new ModSource
+        {
+            Root = root, Layout = modlist != null ? "mo2" : "mod-folders", Profile = profName, ProfilesDir = inst.ProfilesDir,
+            Mods = Entries(dirs), PluginOnlyMods = Entries(all[false]),
+            Overwrite = inst.Ini != null || modlist != null ? inst.OverwriteDir : null,
+        };
     }
 
     public static bool HasMeshes(string d) => Directory.EnumerateDirectories(d)
@@ -222,7 +247,7 @@ internal sealed class ModSource
 /// %LOCALAPPDATA%\ModOrganizer): its profiles folder and selected profile. The mods and profiles folders can live anywhere
 /// (mod_directory, profiles_directory, base_directory with %BASE_DIR%); without a matching ini, profiles\ next to mods\.
 /// </summary>
-internal sealed record Mo2Instance(string? Ini, string ProfilesDir, string? SelectedProfile)
+internal sealed record Mo2Instance(string? Ini, string ProfilesDir, string? SelectedProfile, string? OverwriteDir = null)
 {
     public static Mo2Instance Resolve(string modsDir, string? localAppData = null)
     {
@@ -240,9 +265,10 @@ internal sealed record Mo2Instance(string? Ini, string ProfilesDir, string? Sele
             string baseDir = v.TryGetValue("base_directory", out var b) && b.Length > 0 ? b : Path.GetDirectoryName(ini)!;
             string Dir(string key, string dflt) => Norm((v.TryGetValue(key, out var x) && x.Length > 0 ? x : dflt).Replace("%BASE_DIR%", baseDir, StringComparison.OrdinalIgnoreCase));
             if (!Dir("mod_directory", Path.Combine(baseDir, "mods")).Equals(modsDir, StringComparison.OrdinalIgnoreCase)) continue;
-            return new Mo2Instance(ini, Dir("profiles_directory", Path.Combine(baseDir, "profiles")), v.GetValueOrDefault("selected_profile"));
+            return new Mo2Instance(ini, Dir("profiles_directory", Path.Combine(baseDir, "profiles")), v.GetValueOrDefault("selected_profile"),
+                Dir("overwrite_directory", Path.Combine(baseDir, "overwrite")));
         }
-        return new Mo2Instance(null, Path.Combine(parent, "profiles"), null);
+        return new Mo2Instance(null, Path.Combine(parent, "profiles"), null, Path.Combine(parent, "overwrite"));
     }
 
     private static string Norm(string p)

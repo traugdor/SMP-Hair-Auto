@@ -310,7 +310,7 @@ internal static class HairPlugin
         if (kept > 0) notes.Add($"kept {kept} hair(s) from the earlier {PluginName}");
     }
 
-    /// <summary>Plugin file name -> path, from enabled mods (highest priority wins).</summary>
+    /// <summary>Plugin file name -> path, from the game's Data folder, the enabled mods and overwrite (highest priority wins).</summary>
     public static Dictionary<string, string> PluginFiles(ModSource src)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -319,8 +319,8 @@ internal static class HairPlugin
                 if (f.EndsWith(".esm", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".esp", StringComparison.OrdinalIgnoreCase) ||
                     f.EndsWith(".esl", StringComparison.OrdinalIgnoreCase))
                     map[Path.GetFileName(f)] = f;
-        foreach (var m in src.Mods.Where(m => m.Enabled != false).OrderBy(m => m.Priority ?? -1))
-            foreach (var f in Directory.EnumerateFiles(m.Dir))
+        foreach (var (dir, _) in src.Content())
+            foreach (var f in Directory.EnumerateFiles(dir))
                 if (f.EndsWith(".esp", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".esm", StringComparison.OrdinalIgnoreCase) ||
                     f.EndsWith(".esl", StringComparison.OrdinalIgnoreCase))
                     map[Path.GetFileName(f)] = f;

@@ -257,7 +257,11 @@ namespace SmpHairTool
             dir = Path.GetFullPath(dir);
             if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Folder not found: {dir}");
             var src = ModSource.Open(dir, o.Profile, o.EnabledOnly, skipModNamed: o.Convert.OutModDir == null ? null : Path.GetFileName(o.Convert.OutModDir));
-            foreach (var skip in o.SkipMods) src.Mods.RemoveAll(m => m.Name.Equals(skip, StringComparison.OrdinalIgnoreCase));
+            foreach (var skip in o.SkipMods)
+            {
+                src.Mods.RemoveAll(m => m.Name.Equals(skip, StringComparison.OrdinalIgnoreCase));
+                src.PluginOnlyMods.RemoveAll(m => m.Name.Equals(skip, StringComparison.OrdinalIgnoreCase));
+            }
             string? instance = o.DataDir == null && File.Exists(Path.Combine(Path.GetDirectoryName(dir)!, "ModOrganizer.ini")) ? Path.GetDirectoryName(dir) : mo2;
             src.GameData = o.GameData != null ? Path.GetFullPath(o.GameData) : o.DataDir != null ? dir : ModSource.DetectGameData(instance);
             // Plugins are loose files, so the head-part index is known before any archive is opened. Hair whose folder
@@ -377,7 +381,7 @@ namespace SmpHairTool
                     var nr = NpcFaces.Run(src, outMod, map, e => Emit(o, e), wigs: wigsOn);
                     string npcReport = Path.Combine(ReportsDir, $"npc-faces-{DateTime.Now:yyyyMMdd-HHmmss}.json");
                     Directory.CreateDirectory(Path.GetDirectoryName(npcReport)!);
-                    File.WriteAllText(npcReport, JsonSerializer.Serialize(new { Tool = "SMP Hair Auto", Version = ToolVersion, nr.Patched, nr.Skipped, nr.Errors, nr.Notes, Npcs = nr.Entries }, ReportJson.Options));
+                    File.WriteAllText(npcReport, JsonSerializer.Serialize(new { Tool = "SMP Hair Auto", Version = ToolVersion, nr.Patched, nr.Skipped, nr.Errors, nr.Notes, Plugins = nr.Plugins, Npcs = nr.Entries }, ReportJson.Options));
                     Console.WriteLine($"NPC face report: {npcReport}");
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -647,7 +651,7 @@ namespace SmpHairTool
                     var npc = NpcFaces.Run(src, o.Convert.OutModDir, ConvertedMap(done), e => Emit(o, e), wigs: wigsOn);
                     string npcReport = Path.Combine(ReportsDir, $"npc-faces-{DateTime.Now:yyyyMMdd-HHmmss}.json");
                     Directory.CreateDirectory(Path.GetDirectoryName(npcReport)!);
-                    File.WriteAllText(npcReport, JsonSerializer.Serialize(new { Tool = "SMP Hair Auto", Version = ToolVersion, npc.Patched, npc.Skipped, npc.Errors, npc.Notes, Npcs = npc.Entries }, ReportJson.Options));
+                    File.WriteAllText(npcReport, JsonSerializer.Serialize(new { Tool = "SMP Hair Auto", Version = ToolVersion, npc.Patched, npc.Skipped, npc.Errors, npc.Notes, Plugins = npc.Plugins, Npcs = npc.Entries }, ReportJson.Options));
                     Console.WriteLine($"NPC face report: {npcReport}");
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
