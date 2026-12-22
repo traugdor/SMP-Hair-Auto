@@ -115,6 +115,12 @@ internal static class NpcFaces
     {
         log ??= Console.WriteLine;
         var report = new NpcFaceReport();
+        if (src.PluginsTxt == null)
+        {
+            report.Notes.Add(ModSource.NoLoadOrder);
+            log("NPC faces: " + ModSource.NoLoadOrder);
+            return report;
+        }
         var wanted = converted.ToDictionary(kv => HeadPartIndex.Norm(kv.Key), kv => kv.Value, StringComparer.OrdinalIgnoreCase);
         string stage = Path.Combine(outMod, StagingDir);
         if (Directory.Exists(stage)) Directory.Delete(stage, true);
@@ -126,18 +132,23 @@ internal static class NpcFaces
         var npcs = new Dictionary<(string, uint), Npc>();
         var npcWinner = new Dictionary<(string, uint), string>();     // diagnostics: NPC record -> the plugin whose copy the pass kept
         var npcCopies = new Dictionary<(string, uint), List<(string Plugin, List<(string, uint)> Parts)>>();     // diagnostics: every copy, in load order
-        var allWorn = new HashSet<(string, uint)>();     // head parts listed by ANY NPC_ record (the plugin builder leaves those alone)
-        foreach (var name in HairPlugin.Implicit.Concat(order).Distinct(StringComparer.OrdinalIgnoreCase)
-                     .Where(n => !n.Equals(HairPlugin.PluginName, StringComparison.OrdinalIgnoreCase)))
+        var allWorn = new HashSet<(string, uint)>();     // head parts ANY NPC_ record lists or takes from its race
+        var raceHair = new RaceHair();
+        int pluginNo = 0;
+        var pluginNames = HairPlugin.Implicit.Concat(order).Distinct(StringComparer.OrdinalIgnoreCase).Where(n => !n.Equals(HairPlugin.PluginName, StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var name in pluginNames)
         {
+            Status.Phase($"NPC faces: reading the plugins: {++pluginNo} / {pluginNames.Count}  {name}");
             if (!files.TryGetValue(name, out var path)) { report.Plugins.Add(new PluginStat(name, "not found in the game Data folder or any enabled mod", 0, 0, 0, 0, 0, "")); continue; }
             EspFile f;
-            try { f = EspFile.Read(path, "HDPT", "NPC_"); }
+            try { f = EspFile.Read(path, "HDPT", "NPC_", "RACE"); }
             catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException) { report.Notes.Add($"could not read {name}: {ex.Message}"); report.Plugins.Add(new PluginStat(name, "read failed: " + ex.Message, 0, 0, 0, 0, 0, path)); continue; }
             report.Plugins.Add(new PluginStat(name, "read", f.Masters.Count, f.Records.Count(x => x.Type == "HDPT"), f.Records.Count(x => x.Type == "HDPT" && x.Subs.Any(q => q.Type == "PNAM" && q.Data.Length == 1 && q.Data[0] == 3)), f.Records.Count(x => x.Type == "NPC_"), 0, path));
             foreach (var r0 in f.Records.Where(x => x.Type == "NPC_")) npcWinner[(f.Owner(r0.FormId).ToLowerInvariant(), r0.FormId & 0xFFFFFF)] = name;
             foreach (var r in f.Records)
             {
+                raceHair.Read(f, r);
+                if (r.Type == "RACE") continue;
                 var key = (f.Owner(r.FormId).ToLowerInvariant(), r.FormId & 0xFFFFFF);
                 if (r.Type == "HDPT")
                 {
@@ -171,11 +182,20 @@ internal static class NpcFaces
             int i = report.Plugins.FindIndex(p => p.Plugin.Equals(g.Key, StringComparison.OrdinalIgnoreCase));
             if (i >= 0) report.Plugins[i] = report.Plugins[i] with { NpcWon = g.Count() };
         }
+        Status.Phase("NPC faces: working out the NPCs that wear their race's default hair...");
+        // NPCs that list no hair wear their race's default one.
+        var faceFinder = new FaceFinder(src, outMod);
+        foreach (var n in npcs.Values.ToList())
+        {
+            var hair = raceHair.Unlisted(n.TraitsFromTemplate, n.Race, n.Female, n.Parts, n.Origin, n.Key.Item2, faceFinder);
+            if (hair.Count == 0) continue;
+            npcs[n.Key] = n with { Parts = [.. n.Parts, .. hair] };
+            allWorn.UnionWith(hair);
+        }
         // Extra parts of a worn head part (a hairline): the plugin never adds colliders to them, so their faces carry physics only.
         var wornExtras = allWorn.Where(hdpt.ContainsKey).SelectMany(k => hdpt[k].Extras).ToHashSet();
         var hdptModel = hdpt.Values.GroupBy(h => h.Edid, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last().Model, StringComparer.OrdinalIgnoreCase);
         var hdptType = hdpt.Values.GroupBy(h => h.Edid, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Last().Type, StringComparer.OrdinalIgnoreCase);
-        var faceFinder = new FaceFinder(src, outMod);
         var ctx = new NpcFacePatcher.Context
         {
             Conv = outMod, HdptModel = hdptModel, HdptType = hdptType,
@@ -184,6 +204,7 @@ internal static class NpcFaces
         };
 
         List<ColliderBuilder.ColliderNif> Wanted((string, uint) k) => hdpt.TryGetValue(k, out var hh) && wanted.TryGetValue(HeadPartIndex.Norm(hh.Model), out var l) ? l : [];
+        Status.Phase("NPC faces: finding the NPCs that wear a converted hair...");
         // ---- 2. NPCs wearing a converted hair
         string Label(Npc n) => (n.Edid.Length > 0 ? n.Edid : n.Key.Item2.ToString("X6")) + (n.Name.Length > 0 && n.Name != n.Edid ? $" ({n.Name})" : "");
         var candidates = new List<(Npc Npc, List<(string, uint)> Worn)>();
@@ -197,7 +218,8 @@ internal static class NpcFaces
         // Wig-only candidates: NPCs wearing a hair that is ALREADY SMP (nothing to convert, so the face patch never looks at them) while
         // their baked face carries none. They are checked when the wigs are built.
         var smpOnly = new List<(Npc Npc, List<(string, uint)> Worn)>();
-        if (wigs)
+        if (wigs || !wigsOnly) Status.Phase("NPC faces: checking the already-SMP hairs and their baked faces...");
+        if (wigs || !wigsOnly)    // already-SMP hairs (e.g. Vanilla Hair Remake) get their baked faces patched whenever NPC faces is on, not only with wigs
         {
             var smpMesh = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             bool IsSmpHair(Hdpt h)
@@ -251,6 +273,7 @@ internal static class NpcFaces
         {
             index++;
             emit?.Invoke(new { Event = "npc", Index = index, Total = patchList.Count, Npc = Label(npc) });
+            using var working = Status.Working("NPC " + Label(npc));     // the heartbeat tells the window how long this NPC has been taking
             var hairNames = worn.Select(k => hdpt[k].Edid).ToList();
             NpcFaceEntry Fail(string status, string detail, string? srcFace = null, string? srcMod = null) =>
                 new(Label(npc), npc.Origin, npc.Key.Item2.ToString("X6"), status, detail, hairNames, srcFace, srcMod, null, []);
@@ -323,6 +346,7 @@ internal static class NpcFaces
             }
         }
 
+        Status.Phase("NPC faces: checking which hair records can get colliders...");
         // ---- 3. a hair record may only get colliders when every NPC wearing it was patched; drop the rest until that holds
         var droppedWhy = new Dictionary<Npc, string>();
         bool changed = true;
@@ -359,6 +383,7 @@ internal static class NpcFaces
 
         // ---- 3b. wigs: every NPC whose face was NOT patched (templated, shared hair record, no baked face, ...) gets its own record's
         // converted hair as a wig, except the ones whose face already has SMP.
+        if (wigs) Status.Phase("NPC faces: building the wig list...");
         if (wigs)
         {
             var patched = wigsOnly ? earlier : committed.Select(s => s.Npc.Key).ToHashSet();
@@ -415,6 +440,7 @@ internal static class NpcFaces
             return report;
         }
 
+        Status.Phase("NPC faces: writing the patched faces into the output mod...");
         // ---- 4. commit: only into the output mod; faces an earlier run wrote and this one did not are removed (they are ours)
         var old = LoadManifest(outMod);
         var keep = committed.Select(s => s.RelNif).Concat(committed.Select(s => s.RelXml)).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -445,7 +471,9 @@ internal static class NpcFaces
         if (shadowed.Count > 0)
             report.Notes.Add($"{shadowed.Count} patched face(s) will NOT load while the originals stay in MO2's overwrite folder (it wins over every mod): move those face files into a mod. NPCs: {string.Join(", ", shadowed)}.");
         mods.Remove(ModSource.OverwriteName);
-        if (mods.Count > 0)
+        if (src.DataWins && report.Patched > 0)
+            report.Notes.Add($"In Vortex, let \"{Path.GetFileName(outMod)}\" win its file conflicts and deploy, or the patched faces will not load.");
+        else if (mods.Count > 0)
             report.Notes.Add($"The patched faces replace the originals only when the output mod \"{Path.GetFileName(outMod)}\" is BELOW (higher priority than) the mods they come from: {string.Join(", ", mods)}.");
 
         foreach (var e in report.Entries)
@@ -499,6 +527,15 @@ internal static class NpcFaces
             return (Extract(hit, Path.Combine(stage, "src", origin, fileName)), hit.Where);
         }
 
+        /// <summary>Whether an NPC has a baked face at all, without extracting it from an archive.</summary>
+        public bool Has(string origin, string fileName)
+        {
+            string rel = Path.Combine("meshes", "actors", "character", "facegendata", "facegeom", origin, fileName);
+            if (Loose(rel) != null) return true;
+            _bsa ??= IndexArchives();
+            return _bsa.ContainsKey(rel);
+        }
+
         /// <summary>A mesh by its path relative to meshes\. Archive files are extracted into the staging folder.</summary>
         public string? FindMesh(string relFromMeshes, string stage) => FindFile(Path.Combine("meshes", relFromMeshes), stage);
 
@@ -522,15 +559,30 @@ internal static class NpcFaces
 
         private (string Path, string Mod)? Loose(string rel)
         {
+            if (_src.DataWins && InData(rel) is { } deployed) return deployed;
             foreach (var (dir, name) in Folders().Reverse())
             {
                 string p = Path.Combine(dir, rel);
                 if (File.Exists(p)) return (p, name);
             }
+            return _src.DataWins ? null : InData(rel);
+        }
+
+        private (string Path, string Mod)? InData(string rel)
+        {
             if (_src.GameData == null) return null;
             string data = Path.Combine(_src.GameData, rel);
-            // Under MO2 the Data folder also shows the output mod: a file identical to ours is our own, not a source.
-            return File.Exists(data) && !SameFile(data, Path.Combine(_out, rel)) ? (data, "game Data folder") : null;
+            // The Data folder also shows the deployed output mod: a file identical to ours is our own, not a source.
+            if (!File.Exists(data) || SameFile(data, Path.Combine(_out, rel))) return null;
+            // In Vortex, Data can still hold an earlier deployment of our output, which no longer matches the output folder.
+            return _src.DataWins && IsOurs(data) ? null : (data, "game Data folder");
+        }
+
+        private static bool IsOurs(string path)
+        {
+            if (!path.EndsWith(".nif", StringComparison.OrdinalIgnoreCase)) return false;
+            var info = NifInspector.Inspect(path);
+            return info.OurRig || info.SmpXml?.Contains(@"SMP Hair Auto\", StringComparison.OrdinalIgnoreCase) == true;
         }
 
         private static bool SameFile(string a, string b) =>
@@ -559,10 +611,15 @@ internal static class NpcFaces
         {
             // By file name, as the game sees them: a higher-priority folder's archive replaces a lower one of the same name.
             var present = new Dictionary<string, (string File, string Where)>(StringComparer.OrdinalIgnoreCase);
-            if (_src.GameData != null && Directory.Exists(_src.GameData))
-                foreach (var b in Directory.EnumerateFiles(_src.GameData, "*.bsa")) present[Path.GetFileName(b)] = (b, "game archive " + Path.GetFileName(b));
+            void AddData()
+            {
+                if (_src.GameData != null && Directory.Exists(_src.GameData))
+                    foreach (var b in Directory.EnumerateFiles(_src.GameData, "*.bsa")) present[Path.GetFileName(b)] = (b, "game archive " + Path.GetFileName(b));
+            }
+            if (!_src.DataWins) AddData();
             foreach (var (dir, name) in Folders())
                 foreach (var b in Directory.EnumerateFiles(dir, "*.bsa")) present[Path.GetFileName(b)] = (b, name);
+            if (_src.DataWins) AddData();
 
             var names = IniArchives().Concat(present.Keys.Where(n => n.StartsWith("Skyrim - ", StringComparison.OrdinalIgnoreCase))
                 .Order(StringComparer.OrdinalIgnoreCase)).ToList();

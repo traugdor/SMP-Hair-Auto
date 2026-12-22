@@ -15,7 +15,8 @@ public sealed class HairItem : INotifyPropertyChanged
     public string Name => Path.GetFileNameWithoutExtension(MeshPath);
     /// <summary>"Mod|meshes\path": how the engine (smp-hair-tool) names a hair.</summary>
     public string Key => $"{Mod}|{MeshPath}";
-    public required string Status { get; init; }
+    private string _status = "";
+    public required string Status { get => _status; set { _status = value; PropertyChanged?.Invoke(this, new(nameof(Status))); } }
     /// <summary>Already SMP from another mod: never converted, cannot be moved to Include.</summary>
     public bool Locked { get; init; }
     public bool DefaultInclude { get; init; }
@@ -44,10 +45,15 @@ public sealed class Settings
     /// <summary>Patch the baked FaceGen files of NPCs that wear a converted hair (on by default).</summary>
     public bool NpcFaces { get; set; } = true;
     public bool NpcWigs { get; set; }
+    /// <summary>Save the plugin along the way, every <see cref="CheckpointEvery"/> converted hairs (otherwise only at the end).</summary>
+    public bool Checkpoint { get; set; } = true;
+    public int CheckpointEvery { get; set; } = 25;
     /// <summary>Convert short hair (the per-strand rig) too; off by default because it may need hand-tuned weights.</summary>
     public bool ConvertShortHairs { get; set; }
     /// <summary>Hairs the user moved by hand: key -> true (include) / false (exclude). Re-applied after every scan.</summary>
     public Dictionary<string, bool> Manual { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Hairs reverted with "Revert Converted hair" (keys as <see cref="HairItem.Key"/>): shown as "Manually reverted" until converted again.</summary>
+    public HashSet<string> Reverted { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Baked hairs the user moved by hand in the baked-hairs window: key -> true (include) / false (exclude).</summary>
     public Dictionary<string, bool> BakedManual { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool BakedConvertShort { get; set; }
@@ -60,7 +66,12 @@ public sealed class Settings
     {
         try
         {
-            if (File.Exists(FilePath)) return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
+            if (File.Exists(FilePath))
+            {
+                var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
+                s.Reverted = new(s.Reverted ?? [], StringComparer.OrdinalIgnoreCase);
+                return s;
+            }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
         return new();
@@ -91,6 +102,8 @@ public sealed class ScanNif
 
 public sealed class ScanFile
 {
+    /// <summary>The mods (or Data) folder the scan was made of.</summary>
+    public string? Root { get; set; }
     public List<ScanNif> Nifs { get; set; } = [];
 }
 

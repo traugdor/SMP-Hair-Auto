@@ -300,7 +300,7 @@ internal sealed class Converter(ConvertOptions opt)
         Nif.Save(nif, outNif);
         string outXml = Path.Combine(opt.OutModDir, xmlRel);
         Directory.CreateDirectory(Path.GetDirectoryName(outXml)!);
-        xml.Save(outXml);
+        SmpXmlSystem.Normalize(xml).Save(outXml);
 
         res.Output = outNif;
         res.Xml = outXml;

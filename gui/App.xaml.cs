@@ -1,5 +1,8 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace SmpHairAuto;
 
@@ -11,11 +14,32 @@ public partial class App : Application
 {
     public static string LogsDir => DataLocation.Logs;
 
+    /// <summary>A brush of the theme (App.xaml).</summary>
+    public static Brush Res(string key) => (Brush)Current.FindResource(key);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    /// <summary>Dark title bar (Windows 10 20H1+), and on Windows 11 a title bar and border in the theme's colours. Older Windows ignores it.</summary>
+    private static void DarkTitleBar(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Window w) return;
+        try
+        {
+            IntPtr h = new WindowInteropHelper(w).Handle;
+            int on = 1; DwmSetWindowAttribute(h, 20, ref on, sizeof(int));
+            int caption = 0x110B07; DwmSetWindowAttribute(h, 35, ref caption, sizeof(int));   // COLORREF is 0x00BBGGRR: #070B11
+            int border = 0x68605A; DwmSetWindowAttribute(h, 34, ref border, sizeof(int));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         DispatcherUnhandledException += (_, ev) => { Report(ev.Exception, fatal: false); ev.Handled = true; };
         AppDomain.CurrentDomain.UnhandledException += (_, ev) => { if (ev.ExceptionObject is Exception ex) Report(ex, fatal: true); };
         TaskScheduler.UnobservedTaskException += (_, ev) => { Report(ev.Exception, fatal: false); ev.SetObserved(); };
+        EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent, new RoutedEventHandler(DarkTitleBar));
         base.OnStartup(e);
     }
 

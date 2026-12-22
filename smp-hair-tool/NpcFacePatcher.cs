@@ -138,7 +138,7 @@ internal static class NpcFacePatcher
         using (var opt = new NifSaveOptions { optimize = false, sortBlocks = false })
             if (nif.Save(dstNif, opt) != 0) throw new IOException("save failed: " + dstNif);
         Directory.CreateDirectory(Path.GetDirectoryName(dstXml)!);
-        merged.Save(dstXml);
+        SmpXmlSystem.Normalize(merged).Save(dstXml);
         res.AddedNodes = rigNodes.ToList();
         return res;
     }
@@ -278,35 +278,19 @@ internal static class NpcFacePatcher
     }
 
     /// <summary>
-    /// Merges the XML of a second part (e.g. the hairline) into the first. FSMP gives every bone the values of the
-    /// closest preceding bone-default, and bones before any default have mass 0 (kinematic anchors). So the second
-    /// part's leading anchors must go above the first default, or they inherit its mass and fall free; and its own
-    /// defaults and constraint groups are always kept (never de-duplicated), or its bones and links would silently
-    /// inherit the first part's settings. A bone the first part already declares (e.g. a hair chain bone the hairline's skin only
-    /// references, listed there as an anchor) keeps that declaration; only anchors Merge really places are reported in
-    /// <paramref name="placedAnchors"/>, which the caller checks.
+    /// Merges the XML of a second part (e.g. the hairline) into the first, through <see cref="SmpXmlSystem"/>: the files are read
+    /// into a model and written back by one writer, so the order is a guarantee and not a hope. Every bone and constraint comes
+    /// before every per-vertex-shape (FSMP creates a bone a shape skins to when it reads the shape, bare, and skips the real
+    /// declaration later); anchors (bones with no default, mass 0) come before every bone-default; each bone keeps the
+    /// bone-default it was read under, and each group its constraint default. The first declaration of a bone, shape or
+    /// constraint wins, so the same XML reached through several shapes adds nothing twice. Only anchors this really places are
+    /// reported in <paramref name="placedAnchors"/>, which the caller checks.
     /// </summary>
     internal static XDocument Merge(XDocument a, XDocument b, List<string>? placedAnchors = null)
     {
-        var root = a.Root!;
-        string Key(XElement e) => e.Name.LocalName + "|" + (string)e.Attribute("name")!;
-        var names = root.Elements().Where(e => e.Attribute("name") != null).Select(Key).ToHashSet();
-        var bElements = b.Root!.Elements().ToList();
-        int firstDefault = bElements.FindIndex(e => e.Name == "bone-default");
-        var anchors = new List<XElement>();
-        var rest = new List<XElement>();
-        for (int i = 0; i < bElements.Count; i++)
-        {
-            var e = bElements[i];
-            bool fresh = e.Attribute("name") == null || names.Add(Key(e));
-            if (!fresh) continue;
-            if (e.Name == "bone" && (firstDefault < 0 || i < firstDefault)) { anchors.Add(new XElement(e)); placedAnchors?.Add((string)e.Attribute("name")!); }
-            else rest.Add(new XElement(e));
-        }
-        var aDefault = root.Elements().FirstOrDefault(e => e.Name == "bone-default");
-        foreach (var e in anchors) { if (aDefault != null) aDefault.AddBeforeSelf(e); else root.Add(e); }
-        foreach (var e in rest) root.Add(e);
-        return a;
+        var m = SmpXmlSystem.Parse(a);
+        m.Absorb(SmpXmlSystem.Parse(b), placedAnchors);
+        return m.ToDocument();
     }
 
     /// <summary>Bones a part declares before its own first bone-default (its kinematic anchors).</summary>

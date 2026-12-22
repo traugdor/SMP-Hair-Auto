@@ -103,6 +103,12 @@ internal sealed class ModSource
         }
     }
 
+    /// <summary>Vortex deploys each file conflict's winner into the Data folder, so Data wins over the staging folders.</summary>
+    public bool DataWins => Layout == "vortex-staging" && GameData != null;
+
+    public const string NoLoadOrder = "No plugins.txt was found (in the MO2 profile or %LOCALAPPDATA%\\Skyrim Special Edition), so the load order is unknown. " +
+                                      "NPC faces are not patched and no plugin is written. Deploy your mods with MO2 or Vortex, then run again.";
+
     /// <summary>Base game masters, always active.</summary>
     public static readonly string[] BaseMasters = ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"];
 
@@ -342,6 +348,7 @@ internal sealed class HairScanner(HairMatcher matcher, IReadOnlySet<string>? hea
         var report = new ScanReport { Root = src.Root, Layout = src.Layout, Profile = src.Profile, ModsScanned = src.Mods.Count };
 
         var work = new List<(ModSource.ModEntry Mod, string File, string MeshRel)>();
+        Status.Phase($"Listing the hair NIFs of {src.Mods.Count} mods...");
         foreach (var mod in src.Mods)
             foreach (var meshesDir in Directory.EnumerateDirectories(mod.Dir)
                          .Where(d => Path.GetFileName(d).Equals("meshes", StringComparison.OrdinalIgnoreCase)))
@@ -357,6 +364,8 @@ internal sealed class HairScanner(HairMatcher matcher, IReadOnlySet<string>? hea
 
         var results = new HairNif[work.Count];
         int done = 0;
+        Status.Phase($"Reading {work.Count} hair NIFs...");
+        Status.Scan(0, work.Count);
         Parallel.For(0, work.Count, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, i =>
         {
             var w = work[i];
@@ -380,9 +389,12 @@ internal sealed class HairScanner(HairMatcher matcher, IReadOnlySet<string>? hea
                 ConvertedByTool = info.OurRig,
             };
             int n = Interlocked.Increment(ref done);
+            if (n % 100 == 0) Status.Scan(n, work.Count);
             if (progress && n % 250 == 0) Console.Error.Write($"\r  {n}/{work.Count} NIFs...");
         });
+        Status.Scan(work.Count, work.Count);
         if (progress && work.Count >= 250) Console.Error.WriteLine();
+        Status.Phase("Sorting the scan results...");
 
         report.Nifs = results.OrderBy(r => r.Mod, StringComparer.OrdinalIgnoreCase)
                              .ThenBy(r => r.MeshPath, StringComparer.OrdinalIgnoreCase).ToList();

@@ -20,6 +20,9 @@ namespace SmpHairTool
               convert <nif|Mod|meshes\path>...
                                            Write SMP versions of non-SMP hair into the output mod.
               convert --all                Convert every candidate the scan finds.
+              revert --out-mod <dir> <Mod|meshes\path>...
+                                           Deletes what a conversion writes for these hairs (their NIFs and XMLs, parts included)
+                                           from the output mod, without scanning it, and drops them from the hair list.
               baked-scan --out-mod <dir>   Lists hair that is baked into NPC faces but exists as no mesh anywhere (JSON, --out).
               baked-convert --out-mod <dir> --list <file>
                                            Converts the listed baked-in hairs ("origin plugin|NPC form ID|hair editor ID" per line) and
@@ -42,6 +45,8 @@ namespace SmpHairTool
               --game-data <dir>     The game's real Data folder, for base game plugins and BSAs
                                     (default: from ModOrganizer.ini, else the Steam/GOG registry).
               --no-bsa              Do not read hair meshes from BSA archives.
+              --no-plugin           With convert: only convert the hairs and update the hair list; no plugin, SPID file or wig list,
+                                    no NPC face patching (Rewrite plugin and SPID does those).
               --rewrite-only        With convert: only rewrite the plugin and the SPID file from what the output mod holds.
               --reports <dir>       Reports folder (default: <tool>\reports).
               --cache-dir <dir>     Cache of hair extracted from BSAs (default: %LOCALAPPDATA%\SMPHairAuto\bsa-cache).
@@ -58,6 +63,9 @@ namespace SmpHairTool
               --progress            Also print one JSON line per event to stdout, prefixed "@@" (for the GUI).
               --stdin-cancel        Stop after the current hair when a line "cancel" arrives on stdin; the plugin
                                     is still written for the hairs already converted.
+              --hair-timeout <sec>  Give up on a hair that is still being converted after this many seconds (it is reported as an error
+                                    and the run goes on with the next hair). Default 600; 0 = no limit.
+              --checkpoint-every <n> Save the plugin and hair list after every n converted hairs (default 25); 0 = only at the end.
               --use-templates       Old comparison mode: borrow the rig of the most similar SMP hair.
               --template <nif>      Borrow the rig of this SMP NIF (implies template mode).
 
@@ -116,6 +124,8 @@ namespace SmpHairTool
                     case "--list": o.Positional.AddRange(File.ReadAllLines(Next()).Select(l => l.Trim()).Where(l => l.Length > 0)); break;
                     case "--progress": o.Progress = true; break;
                     case "--stdin-cancel": o.StdinCancel = true; break;
+                    case "--checkpoint-every": CheckpointEvery = Math.Max(0, int.Parse(Next())); break;
+                    case "--hair-timeout": Status.HairTimeout = TimeSpan.FromSeconds(Math.Max(0, int.Parse(Next()))); break;
                     case "--profile": o.Profile = Next(); break;
                     case "--enabled-only": o.EnabledOnly = true; break;
                     case "--hair-folder": o.HairFolders.Add(Next()); break;
@@ -129,6 +139,7 @@ namespace SmpHairTool
                     case "--no-npc-faces": o.NpcFaces = false; break;
                     case "--npc-wigs": o.NpcWigs = true; break;
                     case "--rewrite-only": o.RewriteOnly = true; break;
+                    case "--no-plugin": o.NoPlugin = true; break;
                     case "--skip-mod": o.SkipMods.Add(Next()); break;
                     case "--skip-stress-test": o.Convert.SkipStressTest = true; break;
                     case "--stress-test": o.Convert.SkipStressTest = false; break;
@@ -155,9 +166,12 @@ namespace SmpHairTool
                 }
             }
 
+            // Events, heartbeat and cancel for the window (only with --progress); the first event tells the window which engine this is.
+            Status.Start(o.Progress, o.StdinCancel, ProgressJson, cmd, args);
+
             // Inside MO2's virtual file system long runs can crash and files can be redirected away from the output mod: the
             // converter must be on MO2's Executables Blacklist, so it refuses to run until it is.
-            if (cmd is "scan" or "convert" or "inspect" or "baked-scan" or "baked-convert" && !o.AllowVfs && UsvfsLoaded(ModuleSource()))
+            if (cmd is "scan" or "convert" or "revert" or "inspect" or "baked-scan" or "baked-convert" && !o.AllowVfs && UsvfsLoaded(ModuleSource()))
             {
                 Console.Error.WriteLine(NotBlacklisted);
                 Emit(o, new { Event = "blocked", Reason = "mo2-vfs" });
@@ -171,6 +185,7 @@ namespace SmpHairTool
                     "scan" => Scan(o),
                     "version" => PrintVersion(),
                     "convert" => Convert(o),
+                    "revert" => Revert(o),
                     "baked-scan" => BakedScan(o),
                     "baked-convert" => BakedConvert(o),
                     "diff" when o.Positional.Count == 2 => Validator.Diff(o.Positional[0], o.Positional[1]) == 0 ? 0 : 1,
@@ -189,12 +204,14 @@ namespace SmpHairTool
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or DirectoryNotFoundException)
             {
                 Console.Error.WriteLine(ex.Message);
+                Status.Event(new { Event = "error", Message = ex.Message });
                 return 2;
             }
             catch (Exception ex)
             {
                 // Anything else: one plain line for the user, the details in a crash log, never a raw stack trace.
                 string log = CrashLog(ex, args);
+                Status.Event(new { Event = "error", Message = $"{ex.GetType().Name}: {ex.Message}", Log = log });
                 Console.Error.WriteLine($"ERROR: {ex.GetType().Name}: {ex.Message}");
                 Console.Error.WriteLine($"Details were written to {log}. Please include that file when reporting the problem.");
                 return 3;
@@ -220,6 +237,8 @@ namespace SmpHairTool
             public bool NpcWigs;
             /// <summary>Convert only rewrites the plugin and the SPID file of the output mod from what is already there: no hair, wig list or face is regenerated.</summary>
             public bool RewriteOnly;
+            /// <summary>Convert only the hairs (and save the hair list): no NPC face pass, wig list, plugin or SPID file (Rewrite plugin and SPID does those).</summary>
+            public bool NoPlugin;
             /// <summary>Mods left out of everything (scan, NPC face sources, plugin list), by name (advanced: another tool's output, test mods).</summary>
             public List<string> SkipMods = [];
             public bool All;
@@ -256,6 +275,7 @@ namespace SmpHairTool
             if (dir == null) throw new ArgumentException("No hair source: pass --mods <MO2 mods folder> or --data <Data folder> (or run under MO2).");
             dir = Path.GetFullPath(dir);
             if (!Directory.Exists(dir)) throw new DirectoryNotFoundException($"Folder not found: {dir}");
+            Status.Phase("Reading the mod list and load order...");
             var src = ModSource.Open(dir, o.Profile, o.EnabledOnly, skipModNamed: o.Convert.OutModDir == null ? null : Path.GetFileName(o.Convert.OutModDir));
             foreach (var skip in o.SkipMods)
             {
@@ -266,6 +286,7 @@ namespace SmpHairTool
             src.GameData = o.GameData != null ? Path.GetFullPath(o.GameData) : o.DataDir != null ? dir : ModSource.DetectGameData(instance);
             // Plugins are loose files, so the head-part index is known before any archive is opened. Hair whose folder
             // name says nothing about hair (HG's 4uplod-M, FreeCC's FreeCCHighPoly) is pulled out of its BSA here.
+            Status.Phase("Reading the hair records of the plugins (head parts)...");
             src.HeadParts = HeadPartIndex.Build(src);
             if (withBsa && !o.NoBsa)
                 BsaSources.Add(src, new HairMatcher(o.HairFolders), src.GameData != null && !src.GameData.Equals(dir, StringComparison.OrdinalIgnoreCase) || o.DataDir != null ? src.GameData : null, progress: true, HeadPartIndex.WithExtraParts(src.HeadParts));
@@ -293,7 +314,7 @@ namespace SmpHairTool
         }
 
         /// <summary>The plugin (and the list of converted hairs) is saved after this many converted hairs, not only at the end.</summary>
-        private const int CheckpointEvery = 25;
+        private static int CheckpointEvery = 25;
 
         /// <summary>The tool's version (1.0.0), as in the exe's file properties.</summary>
         public static string ToolVersion =>
@@ -312,7 +333,7 @@ namespace SmpHairTool
 
         private static void Emit(Opts o, object e)
         {
-            if (o.Progress) Console.WriteLine("@@" + JsonSerializer.Serialize(e, ProgressJson));
+            if (o.Progress) Status.Event(e);
         }
 
         private static ScanReport RunScan(Opts o, ModSource src, bool progress)
@@ -322,6 +343,7 @@ namespace SmpHairTool
             {
                 try
                 {
+                    Status.Phase("Checking the scan saved by the Scan button...");
                     var cached = JsonSerializer.Deserialize<ScanReport>(File.ReadAllText(o.ScanCache), ReportJson.Options);
                     // Used only when it is of these same mods and every file it lists (a sample) is still there.
                     if (cached != null && cached.Nifs.Count > 0 && string.Equals(cached.Root, src.Root, StringComparison.OrdinalIgnoreCase)
@@ -335,6 +357,7 @@ namespace SmpHairTool
                 }
                 catch (Exception ex) when (ex is JsonException or IOException) { Console.Error.WriteLine("The saved scan could not be read: scanning again."); }
             }
+            Status.Phase($"Scanning {src.Mods.Count} mods for hair NIFs...");
             var hairModels = HeadPartIndex.HairModels(src.HeadParts ?? HeadPartIndex.Build(src));
             var report = new HairScanner(new HairMatcher(o.HairFolders), hairModels).Scan(src, progress);
             report.ElapsedSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
@@ -347,11 +370,14 @@ namespace SmpHairTool
             string outPath = Path.GetFullPath(o.Out ?? Path.Combine(ReportsDir, "smp-scan.json"));
             GuardOutside(outPath, src.Root);
             var report = RunScan(o, src, progress: true);
+            Status.Phase("Marking head parts, converted hairs and overridden copies...");
             Flag(report, src, o.Convert.OutModDir);
             ReportPrinter.Print(report, o.Verbose);
+            Status.Phase("Writing the scan report...");
             Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
             File.WriteAllText(outPath, JsonSerializer.Serialize(report, ReportJson.Options));
             Console.WriteLine($"\nJSON report: {outPath}");
+            Emit(o, new { Event = "scan-done", Hairs = report.Nifs.Count, Report = outPath });
             return 0;
         }
 
@@ -362,10 +388,12 @@ namespace SmpHairTool
         private static int RewriteFiles(Opts o, ModSource src)
         {
             string outMod = o.Convert.OutModDir!;
+            Status.Phase("Reading the hair list of the output mod...");
             var hairs = HairManifest.Load(outMod);
             foreach (var key in hairs.Keys.ToList())
                 if (!File.Exists(OutputPaths.For(o.Convert, key).Nif)) hairs.Remove(key);
             if (hairs.Count == 0) { Console.WriteLine("Nothing to rewrite: the output mod has no converted hairs yet. Run Convert first."); return 1; }
+            Status.Phase("Building the collider head parts from the body meshes...");
             using var colliders = o.NoColliders ? null : new ColliderBuilder(src);
             var collision = colliders == null ? null : CollisionSetup.Create(src, outMod, colliders);
             if (collision == null) { Console.WriteLine("Cannot rewrite the plugin without colliders (--no-colliders)."); return 1; }
@@ -390,6 +418,7 @@ namespace SmpHairTool
                 }
             }
             Emit(o, new { Event = "phase", Text = "Writing the plugin and the SPID file..." });
+            if (src.PluginsTxt == null) { Console.WriteLine(ModSource.NoLoadOrder); return 1; }
             var byMesh = collision.Colliders.GroupBy(c => c.MeshRel, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
             var converted = hairs.ToDictionary(kv => kv.Key, kv => kv.Value.Where(byMesh.ContainsKey).Select(m => byMesh[m]).ToList(), StringComparer.OrdinalIgnoreCase);
             var plugin = HairPlugin.Build(src, converted, outMod, collision.Colliders, NpcFaces.LoadSafeHairs(outMod));
@@ -403,13 +432,66 @@ namespace SmpHairTool
             return 0;
         }
 
+        /// <summary>
+        /// Takes the listed hairs ("Mod|meshes\path", positional or --list) out of the output mod without looking at it: from the source mods it works out
+        /// the files a conversion would have written (the hair's NIF and XML, and those of every part it would convert with it) and deletes
+        /// exactly those. A file that is not there is fine (the converter found nothing to change). The hairs also leave the hair list;
+        /// the plugin, the SPID file, the wigs and the NPC faces are not touched (Rewrite plugin and SPID rebuilds them).
+        /// </summary>
+        private static int Revert(Opts o)
+        {
+            if (o.Convert.OutModDir == null) throw new ArgumentException("revert needs --out-mod <folder> (the output mod).");
+            if (o.Positional.Count == 0) throw new ArgumentException("revert needs the hairs to revert (Mod|meshes\\path or --list <file>).");
+            var src = Source(o);
+            GuardOutside(o.Convert.OutModDir, src.Root, allowOwnMod: true);
+            var report = RunScan(o, src, progress: false);
+            Status.Phase("Reading the hair records to find each hair's parts...");
+            var proc = new ProceduralConverter(o.Convert, new RigSettings(), src, HeadPartIndex.Build(src), null);
+            Emit(o, new { Event = "start", Total = o.Positional.Count });
+            Status.Phase($"Deleting the converted files of {o.Positional.Count} hair(s)...");
+            var meshes = new List<string>();
+            int index = 0, failed = 0;
+            foreach (var spec in o.Positional)
+            {
+                var deleted = new List<string>();
+                string? error = null;
+                string mesh = spec.Contains('|') ? spec.Split('|', 2)[1] : spec;
+                var rels = new List<string> { mesh };
+                try
+                {
+                    var hair = report.Nifs.FirstOrDefault(n => spec.Contains('|')
+                        ? n.Mod.Equals(spec.Split('|', 2)[0], StringComparison.OrdinalIgnoreCase) && n.MeshPath.Equals(mesh, StringComparison.OrdinalIgnoreCase)
+                        : n.FullPath.Equals(Path.GetFullPath(spec), StringComparison.OrdinalIgnoreCase));
+                    if (hair != null) { mesh = hair.MeshPath; rels = [mesh, .. proc.PartMeshes(hair)]; }
+                    else Console.Error.WriteLine($"{spec}: not found by the scan; only the hair's own NIF and XML are removed (its parts could not be worked out).");
+                    meshes.Add(mesh);
+                    foreach (var rel in rels.Distinct(StringComparer.OrdinalIgnoreCase))
+                    {
+                        var p = OutputPaths.For(o.Convert, rel);
+                        foreach (var f in new[] { p.Nif, p.Xml })
+                            if (File.Exists(f)) { File.Delete(f); deleted.Add(Path.GetRelativePath(o.Convert.OutModDir, f)); }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { error = ex.Message; failed++; }
+                Console.WriteLine($"{spec}  reverted: {deleted.Count} file(s) deleted" + (error != null ? $"; ERROR {error}" : ""));
+                Emit(o, new { Event = "revert", Index = ++index, Total = o.Positional.Count, Hair = spec, Deleted = deleted, Error = error });
+            }
+            Status.Phase("Updating the hair list of the output mod...");
+            var hairs = HairManifest.Load(o.Convert.OutModDir);
+            if (meshes.Count(m => hairs.Remove(m)) > 0) HairManifest.Save(o.Convert.OutModDir, hairs);
+            Emit(o, new { Event = "reverted-done", Hairs = index - failed, Failed = failed });
+            return failed == 0 ? 0 : 1;
+        }
+
         /// <summary>Lists the hairs that are baked into NPC faces but exist as no mesh anywhere (see <see cref="BakedHairs"/>); read-only.</summary>
         private static int BakedScan(Opts o)
         {
             if (o.Convert.OutModDir == null) throw new ArgumentException("baked-scan needs --out-mod <folder> (the output mod).");
             var src = Source(o);
             string outPath = Path.GetFullPath(o.Out ?? Path.Combine(ReportsDir, "baked-scan.json"));
-            return BakedHairs.Scan(src, o.Convert.OutModDir, o.NoBsa, outPath, e => Emit(o, e), Console.WriteLine);
+            int code = BakedHairs.Scan(src, o.Convert.OutModDir, o.NoBsa, outPath, e => Emit(o, e), Console.WriteLine);
+            Emit(o, new { Event = "baked-scan-done", Report = outPath, Code = code });
+            return code;
         }
 
         /// <summary>
@@ -424,15 +506,9 @@ namespace SmpHairTool
             if (src.GameData != null && IsInside(o.Convert.OutModDir, src.GameData))
                 throw new ArgumentException($"The output folder {o.Convert.OutModDir} is inside the game's Data folder ({src.GameData}). Pick a folder outside Data.");
             if (o.Positional.Count == 0) throw new ArgumentException("baked-convert needs the hairs to convert (--list <file>).");
-            bool cancel = false;
-            if (o.StdinCancel)
-                new Thread(() =>
-                {
-                    try { for (string? line; (line = Console.In.ReadLine()) != null;) if (line.Trim().Equals("cancel", StringComparison.OrdinalIgnoreCase)) { cancel = true; break; } }
-                    catch (IOException) { }
-                }) { IsBackground = true }.Start();
+            // Cancel (a line on stdin, read by Status) is checked between hairs.
             Emit(o, new { Event = "start", Total = o.Positional.Count });
-            return BakedHairs.Run(src, o.Convert.OutModDir, o.Convert, o.Positional, o.NoBsa, o.Parallel, o.Workers, ReportsDir, e => Emit(o, e), Console.WriteLine, () => Volatile.Read(ref cancel));
+            return BakedHairs.Run(src, o.Convert.OutModDir, o.Convert, o.Positional, o.NoBsa, o.Parallel, o.Workers, ReportsDir, e => Emit(o, e), Console.WriteLine, () => Status.Cancelled);
         }
 
         private static int Convert(Opts o)
@@ -452,6 +528,7 @@ namespace SmpHairTool
             Console.Error.WriteLine($"Scanning {src.Mods.Count} mods for hair...");
             var report = RunScan(o, src, progress: false);
 
+            Status.Phase("Matching the hair list against the scan...");
             List<HairNif> targets;
             if (o.All)
             {
@@ -476,8 +553,10 @@ namespace SmpHairTool
 
             bool templates = o.UseTemplates || o.Template != null;
             var conv = new Converter(o.Convert);
+            if (!templates) Status.Phase("Reading the hair records of the plugins (head parts)...");
             var headParts = templates ? null : HeadPartIndex.Build(src);
             if (headParts != null) Console.Error.WriteLine($"Read {headParts.Count} head part records from active plugins.");
+            if (!templates && !o.NoColliders) Status.Phase("Building the collider head parts from the body meshes...");
             using var colliders = templates || o.NoColliders ? null : new ColliderBuilder(src);
             var collision = colliders == null ? null : CollisionSetup.Create(src, o.Convert.OutModDir, colliders);
             if (collision != null)
@@ -488,20 +567,16 @@ namespace SmpHairTool
             if (colliders != null) Console.Error.WriteLine($"Colliders from body: {colliders.BodySource ?? "(none, default ellipsoid)"} ({colliders.BodyColliderVertices} verts); head: {colliders.HeadSource ?? "(none, default ellipsoid)"}");
             foreach (var n in colliders?.Notes ?? []) Console.Error.WriteLine("  note: " + n);
             var proc = new ProceduralConverter(o.Convert, new RigSettings(), src, headParts, collision);
+            Status.Phase("Preparing the output mod...");
             string? xsd = FindXsd(src);
             WriteMarker(o.Convert.OutModDir);
             // Files a killed run left half-written (only this tool's own ".partial" files) are removed; their hairs convert again.
             foreach (var f in Directory.EnumerateFiles(o.Convert.OutModDir, "*" + ProceduralConverter.Partial, SearchOption.AllDirectories))
                 try { File.Delete(f); } catch (IOException) { }
             var results = new List<ConvertResult>();
-            bool cancel = false;
-            if (o.StdinCancel)
-                new Thread(() =>
-                {
-                    try { for (string? line; (line = Console.In.ReadLine()) != null;) if (line.Trim().Equals("cancel", StringComparison.OrdinalIgnoreCase)) { cancel = true; break; } }
-                    catch (IOException) { }
-                }) { IsBackground = true }.Start();
+            // Cancel (a line "cancel" on stdin, read by Status) is checked before every hair; Status.Cancelled is the one flag for every command.
             Emit(o, new { Event = "start", Total = targets.Count });
+            Status.Phase($"Converting {targets.Count} hair(s)...");
 
             // Results by target index; null = not converted (cancelled before it started).
             var slots = new ConvertResult?[targets.Count];
@@ -521,7 +596,7 @@ namespace SmpHairTool
             }
             HairPlugin.Result? WritePlugin(IEnumerable<int> doneIdx)
             {
-                if (collision == null) return null;
+                if (collision == null || src.PluginsTxt == null) return null;     // an override needs the winning record
                 var converted = ConvertedMap(doneIdx);
                 // Hairs worn by NPCs whose baked faces were patched (an earlier run's or this one's) get the colliders too.
                 return converted.Count == 0 ? null : HairPlugin.Build(src, converted, o.Convert.OutModDir!, collision.Colliders, NpcFaces.LoadSafeHairs(o.Convert.OutModDir!));
@@ -531,7 +606,12 @@ namespace SmpHairTool
             void Checkpoint(ConvertResult r)
             {
                 if (r.Error != null || r.Skipped != null || r.Output == null) return;
-                if (++convertedSoFar % CheckpointEvery == 0) WritePlugin(Enumerable.Range(0, targets.Count).Where(i => slots[i] != null));
+                if (++convertedSoFar % Math.Max(1, CheckpointEvery) == 0 && CheckpointEvery > 0 && !o.NoPlugin)
+                {
+                    Status.Phase($"Saving progress after {convertedSoFar} hairs (plugin and hair list)...");
+                    WritePlugin(Enumerable.Range(0, targets.Count).Where(i => slots[i] != null));
+                    Status.Phase($"Converting {targets.Count} hair(s)...");
+                }
             }
 
             // One hair: convert, then validate its XMLs.
@@ -541,13 +621,16 @@ namespace SmpHairTool
                 try
                 {
                     if (t.IsSmp) { r = new ConvertResult { Source = t.FullPath, Skipped = "already SMP" }; }
-                    else if (!templates) r = proc.Convert(t);
+                    // Each hair runs under the watchdog (Status.RunHair): one that never finishes is given up on instead of hanging the run,
+                    // and the heartbeat tells the window which hairs are in progress and for how long.
+                    else if (!templates) r = Status.RunHair($"{t.Mod}|{t.MeshPath}", t.FullPath, () => proc.Convert(t));
                     else
-                    {
-                        var rig = picker.Rig(t) ?? throw new InvalidOperationException("could not read target mesh");
-                        var tpl = forced ?? picker.Pick(t, rig) ?? throw new InvalidOperationException("no usable SMP template found");
-                        r = conv.Convert(t, tpl);
-                    }
+                        r = Status.RunHair($"{t.Mod}|{t.MeshPath}", t.FullPath, () =>
+                        {
+                            var rig = picker.Rig(t) ?? throw new InvalidOperationException("could not read target mesh");
+                            var tpl = forced ?? picker.Pick(t, rig) ?? throw new InvalidOperationException("no usable SMP template found");
+                            return conv.Convert(t, tpl);
+                        });
                 }
                 catch (Exception ex)
                 {
@@ -595,7 +678,7 @@ namespace SmpHairTool
                 int index = 0;
                 foreach (var t in targets)
                 {
-                    if (Volatile.Read(ref cancel)) { Emit(o, new { Event = "cancelled", Done = index }); Console.WriteLine("Cancelled: stopping before the next hair."); break; }
+                    if (Status.Cancelled) { Emit(o, new { Event = "cancelled", Done = index }); Console.WriteLine("Cancelled: stopping before the next hair."); break; }
                     index++;
                     Emit(o, new { Event = "hair", Index = index, Total = targets.Count, Hair = $"{t.Mod}|{t.MeshPath}" });
                     var r = ConvertOne(t);
@@ -609,7 +692,9 @@ namespace SmpHairTool
                 // Several hairs at once. Everything shared is loaded before the workers start and only read after that; each
                 // hair opens its own NIFs. Hairs that write the same output file (a shared hairline, the same mesh from two
                 // mods) form one work item and run in list order, so the file ends up as a serial run leaves it.
+                Status.Phase($"Preparing {workers} parallel workers (loading what every hair shares)...");
                 collision?.Warm();
+                Status.Phase($"Converting {targets.Count} hair(s) on {workers} workers...");
                 var existed = Directory.Exists(o.Convert.OutModDir)
                     ? Directory.EnumerateDirectories(o.Convert.OutModDir, "*", SearchOption.AllDirectories).Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase)
                     : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -621,7 +706,7 @@ namespace SmpHairTool
                 {
                     foreach (int i in g)
                     {
-                        if (Volatile.Read(ref cancel)) return;
+                        if (Status.Cancelled) return;
                         var t = targets[i];
                         lock (io) Emit(o, new { Event = "hair", Index = ++started, Total = targets.Count, Hair = $"{t.Mod}|{t.MeshPath}" });
                         var r = ConvertOne(t);
@@ -629,10 +714,11 @@ namespace SmpHairTool
                         lock (io) { Print(t, r, ++finished, null); Checkpoint(r); }
                     }
                 });
-                if (Volatile.Read(ref cancel)) { Emit(o, new { Event = "cancelled", Done = finished }); Console.WriteLine("Cancelled: the hairs already started were finished."); }
+                if (Status.Cancelled) { Emit(o, new { Event = "cancelled", Done = finished }); Console.WriteLine("Cancelled: the hairs already started were finished."); }
                 // A new folder is named the way the first hair to create it spells it; in a serial run that is the first hair in
                 // list order, so give every folder this run created that spelling (Windows ignores case, but the output stays
                 // the same as a serial run's).
+                Status.Phase("Tidying the output folders...");
                 FolderCasing(o.Convert.OutModDir, existed, Enumerable.Range(0, targets.Count).Where(i => slots[i] != null).SelectMany(i => slots[i]!.Written));
                 // Stress reports are named by file name only: write them in list order, as a serial run does.
                 for (int i = 0; i < targets.Count; i++)
@@ -643,12 +729,15 @@ namespace SmpHairTool
 
             // NPC faces: every NPC wearing a converted hair gets its baked face patched (then the plugin may give those hairs the colliders).
             bool wigsOn = o.NpcFaces && o.NpcWigs;
-            if (!wigsOn && !templates && !Volatile.Read(ref cancel)) Wigs.Clear(o.Convert.OutModDir!);     // wigs of an earlier run go when the option is off
-            if (o.NpcFaces && !templates && !Volatile.Read(ref cancel))
+            if (!wigsOn && !o.NoPlugin && !templates && !Status.Cancelled) Wigs.Clear(o.Convert.OutModDir!);     // wigs of an earlier run go when the option is off
+            if (o.NpcFaces && !o.NoPlugin && !templates && !Status.Cancelled)
             {
                 try
                 {
-                    var npc = NpcFaces.Run(src, o.Convert.OutModDir, ConvertedMap(done), e => Emit(o, e), wigs: wigsOn);
+                    Status.Phase("NPC faces: saving the hair list...");
+                    var npcMap = ConvertedMap(done);
+                    var npc = NpcFaces.Run(src, o.Convert.OutModDir, npcMap, e => Emit(o, e), wigs: wigsOn);
+                    Status.Phase("NPC faces: writing the NPC face report...");
                     string npcReport = Path.Combine(ReportsDir, $"npc-faces-{DateTime.Now:yyyyMMdd-HHmmss}.json");
                     Directory.CreateDirectory(Path.GetDirectoryName(npcReport)!);
                     File.WriteAllText(npcReport, JsonSerializer.Serialize(new { Tool = "SMP Hair Auto", Version = ToolVersion, npc.Patched, npc.Skipped, npc.Errors, npc.Notes, Plugins = npc.Plugins, Npcs = npc.Entries }, ReportJson.Options));
@@ -661,10 +750,16 @@ namespace SmpHairTool
             }
 
             // Plugin: collider head parts + overrides adding them to every converted hair's HDPT record.
-            if (collision != null)
+            if (o.NoPlugin) ConvertedMap(done);     // only the hair list is updated, so a later Rewrite includes these hairs
+            else if (collision != null)
             {
                 Emit(o, new { Event = "phase", Text = "Writing the plugin and the SPID file..." });
                 var plugin = WritePlugin(done);
+                if (src.PluginsTxt == null)
+                {
+                    ConvertedMap(done);     // the hair list is still saved, for a later run with a load order
+                    Console.WriteLine(ModSource.NoLoadOrder);
+                }
                 if (plugin != null)
                 {
                     Console.WriteLine($"\nPlugin: {plugin.Path} (regular, not ESL-flagged), {plugin.Overridden.Count} head part override(s):");
@@ -681,6 +776,7 @@ namespace SmpHairTool
             Console.WriteLine($"Output written to {Path.GetFullPath(o.Convert.OutModDir)}" + (File.Exists(pluginPath) ? $" (plugin: {pluginPath})" : " (no plugin)"));
             Emit(o, new { Event = "written", OutMod = Path.GetFullPath(o.Convert.OutModDir), Plugin = File.Exists(pluginPath) ? pluginPath : null,
                 Hairs = HairManifest.Load(o.Convert.OutModDir).Count });
+            Status.Phase("Writing the conversion report...");
             string reportPath = Path.Combine(ReportsDir, $"convert-{DateTime.Now:yyyyMMdd-HHmmss}.json");
             Directory.CreateDirectory(Path.GetDirectoryName(reportPath)!);
             File.WriteAllText(reportPath, JsonSerializer.Serialize(Report(results), ReportJson.Options));
@@ -803,6 +899,7 @@ namespace SmpHairTool
             Emit(o, new { Event = "start", Total = 0 });
             Console.WriteLine("Inspect and Fix: inspecting all converted hairs...");
             LoadHairParts(o);
+            Status.Phase("Inspecting the converted hairs in the output mod...");
             var results = HairCheck.Run(outMod, workers, (r, i, n) => Emit(o, new { Event = "inspected", Index = i, Total = n, Hair = r.Nif, r.Severity }));
             static bool FarPiece(HairCheckResult r) => r.Findings.Any(f => f.Check == "4 far piece" && f.Severity == "Problem");
             static bool Embedded(HairCheckResult r) => r.Findings.Any(f => f.Check == "8 embedded rope");
@@ -829,7 +926,7 @@ namespace SmpHairTool
             }
             var flagged = results.Where(r => FarPiece(r) || Embedded(r)).ToList();
             Console.WriteLine($"Inspect and Fix: {flagged.Count(FarPiece)} hair(s) flagged for a far piece, {flagged.Count(Embedded)} for a rope lying in its own sheet.");
-            if (flagged.Count > 0)
+            if (flagged.Count > 0 && !Status.Cancelled)
             {
                 var src = Source(o);
                 Console.Error.WriteLine($"Scanning {src.Mods.Count} mods for hair...");
@@ -866,6 +963,7 @@ namespace SmpHairTool
                         RegionRigger.SplitFront = true;
                         RegionRigger.MergeRopes = fixable.SelectMany(r => r.Findings.Where(f => f.Check == "8 embedded rope" && f.Prefix != null))
                             .GroupBy(f => f.Prefix!).ToDictionary(g => g.Key, g => g.SelectMany(f => f.Stems ?? []).ToHashSet());
+                        Status.Phase($"Inspect and Fix: converting {targets.Count} flagged hair(s) again...");
                         int code = Convert(o);
                         if (code != 0) return code;
                         // Only the fixed hairs are inspected again, each chain judged on the hair it drives; the fix is confirmed or reverted per hair.
@@ -875,7 +973,7 @@ namespace SmpHairTool
                         // The careful plan can put a hair's cards into different regions, so a rope lying in its sheet may turn up in a
                         // region the hair was not flagged for. Those regions get merged too, and only those hairs are converted again
                         // (at most twice more).
-                        for (int round = 2; round <= 3; round++)
+                        for (int round = 2; round <= 3 && !Status.Cancelled; round++)
                         {
                             var retry = new HashSet<string>();
                             foreach (var r in fixable)
@@ -891,6 +989,7 @@ namespace SmpHairTool
                             Console.WriteLine($"Inspect and Fix: round {round}: {retry.Count} hair(s) show a rope in its sheet in the new regions too: merged there as well.");
                             o.Positional.Clear();
                             o.Positional.AddRange(targets.Where(t => retry.Contains(Key(t.MeshPath))).Select(t => $"{t.Mod}|{t.MeshPath}"));
+                            Status.Phase($"Inspect and Fix: round {round}: converting {retry.Count} hair(s) again...");
                             code = Convert(o);
                             if (code != 0) return code;
                             foreach (var c in HairCheck.Check(outMod, fixable.Where(r => retry.Contains(r.Nif.ToLowerInvariant())).Select(r => r.Nif), perChain: true))
@@ -930,7 +1029,7 @@ namespace SmpHairTool
             var bandsBefore = groupFlagged.ToDictionary(r => r.Nif, r => HairCheck.GroupBands.GetValueOrDefault(Path.GetFileName(r.Nif)) ?? "(not measured)", StringComparer.OrdinalIgnoreCase);
             string BandsNow(HairCheckResult r) => HairCheck.GroupBands.GetValueOrDefault(Path.GetFileName(r.Nif)) ?? "(not measured)";
             Console.WriteLine($"Inspect and Fix: {groupFlagged.Count} hair(s) flagged for a free-hanging mass that kept head or spine weight.");
-            if (groupFlagged.Count > 0)
+            if (groupFlagged.Count > 0 && !Status.Cancelled)
             {
                 Emit(o, new { Event = "phase", Text = $"Free-hanging mass fix and re-check ({groupFlagged.Count} hairs)..." });
                 var src = Source(o);
@@ -1053,7 +1152,7 @@ namespace SmpHairTool
                 FixLog.Add($"{r.Nif}: sag fix not applied: the hair was confirmed by the free-hanging mass fix");
             Console.WriteLine($"Inspect and Fix: {sagging.Count} short hair(s) flagged for sag.");
             if (sagging.Count > 0) Emit(o, new { Event = "phase", Text = $"Short hair sag fix and re-check ({sagging.Count} hairs)..." });
-            if (sagging.Count > 0)
+            if (sagging.Count > 0 && !Status.Cancelled)
             {
                 string backup = Path.Combine(Path.GetTempPath(), "smp-hair-auto-sag-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(backup);
@@ -1120,6 +1219,7 @@ namespace SmpHairTool
             var sw = Stopwatch.StartNew();
             Emit(o, new { Event = "start", Total = 0 });
             LoadHairParts(o);
+            Status.Phase("Inspecting the converted hairs in the output mod...");
             var results = HairCheck.Run(outMod, workers, (r, i, n) =>
             {
                 Emit(o, new { Event = "inspected", Index = i, Total = n, Hair = r.Nif, r.Severity });

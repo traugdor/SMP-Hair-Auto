@@ -17,6 +17,10 @@ User documentation: [docs/README-user.txt](docs/README-user.txt) (the README shi
 
 Details, and what to attach when reporting a problem, are in the [user README](docs/README-user.txt).
 
+## 1.5.0
+
+Baked (facegen-only) hairs are cut into real hair NIFs, NPCs on a race-default or already-SMP hair are face-patched, Vortex setups read plugins.txt, every SMP XML comes from one writer (bones before shapes), a live status bar with a silence warning and a 10-minute per-hair timeout, a two-click Cancel, right-click Convert/Revert, and a dark theme with a new icon. See the [user README](docs/README-user.txt).
+
 ## Projects
 
 | Folder | What |

@@ -403,6 +403,9 @@ internal static class NpcFaceNif
             if (!parsed.ContainsKey(s.Data) || !parsed.ContainsKey(s.Part)) continue;
             int nv = t == "NiTriShape" ? BitConverter.ToUInt16(dst.Blocks[p.Data], 4) : p.Verts;
             var sd = parsed[s.Data].P; var sp = parsed[s.Part].P;
+            // A skinned SE BSTriShape (not a BSDynamicTriShape) keeps its vertices in the skin partition and has 0 in its own header:
+            // the vertex count is then the partition's vertex data size over its vertex size.
+            if (nv == 0 && bsver == 100 && t == "BSTriShape" && sp.SseVSize > 0) nv = (int)(sp.SseData / sp.SseVSize);
             if (sd.SkinBones.Count != s.Bones.Count) errors.Add($"{name}: skin data has {sd.SkinBones.Count} bones, instance {s.Bones.Count}");
             var sums = new double[nv];
             foreach (var bw in sd.SkinBones)

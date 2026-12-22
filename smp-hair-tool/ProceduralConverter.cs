@@ -102,6 +102,11 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         var res = new ConvertResult { Source = target.FullPath, TemplateReason = "procedural", Parts = [] };
         var mainPaths = OutputPaths.For(opt, target.MeshPath);
         if (File.Exists(mainPaths.Nif) && !opt.Overwrite) { res.Skipped = "output exists (use --overwrite)"; res.Output = mainPaths.Nif; return res; }
+        // A part of another hair (its hairline, a tie, a braid) is written by that hair's conversion, pointing at the hair's one XML.
+        // Converting the part again on its own would replace that with a NIF and an XML of its own: two physics systems for one
+        // hair, and the part's bones missing from the hair's XML.
+        if (File.Exists(mainPaths.Nif) && IsExtraPart(target.MeshPath) && WrittenByAnotherHair(mainPaths))
+        { res.Skipped = "written as part of its hair's group (shared XML); convert the hair to redo it"; res.Output = mainPaths.Nif; return res; }
 
         var parts = FindParts(target, out var skippedParts);
         using var main = Nif.Load(target.FullPath);
@@ -271,7 +276,7 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
                 bool hold = ReferenceEquals(owner.Rig.Chains, mainRig.Chains) && mainRig.Strand && !IsExtraPart(target.MeshPath);
                 var xml = ProcXml.Build(allChains, hairShapes, cols, anchors, Path.GetFileName(part.MeshRel), bundleLinks: allLinks, hairMargin: hairMargin, holdShape: hold, holdPerChain: GroupPlan || ownRigParts);
                 Directory.CreateDirectory(Path.GetDirectoryName(paths.Xml)!);
-                xml.Save(paths.Xml + Partial);
+                SmpXmlSystem.Normalize(xml).Save(paths.Xml + Partial);
                 pending.Add(paths.Xml);
 
                 double err = Validator.RestPose(paths.Nif + Partial).Max;
@@ -309,6 +314,9 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
         return rels.SelectMany(r => { var o = OutputPaths.For(opt, r); return new[] { o.Nif, o.Xml }; })
             .Select(p => Path.GetFullPath(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
+
+    /// <summary>The meshes (relative paths) of the extra parts converting <paramref name="target"/> would convert with it (hairline, braid...); reads only.</summary>
+    public List<string> PartMeshes(HairNif target) => FindParts(target, out _).Select(p => p.MeshRel).ToList();
 
     /// <summary>Extra parts from the HDPT record (resolved to the winning file); falls back to "&lt;name&gt;Hl.nif".</summary>
     private List<Part> FindParts(HairNif target, out List<string> skipped)
@@ -642,6 +650,19 @@ internal sealed class ProceduralConverter(ConvertOptions opt, RigSettings rs, Mo
             changed++;
         }
         return changed;
+    }
+
+    /// <summary>The output NIF points at an XML other than the one this mesh would get on its own: another hair's conversion wrote it as its part.</summary>
+    private static bool WrittenByAnotherHair(OutputPaths paths)
+    {
+        static string Norm(string? s) => (s ?? "").Replace('/', '\\').Trim().ToLowerInvariant();
+        try
+        {
+            using var n = Nif.Load(paths.Nif);
+            string? x = Nif.SmpXmlPath(n);
+            return x != null && Norm(x) != Norm(paths.XmlRef);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or EndOfStreamException) { return false; }
     }
 
     /// <summary>The mesh is an extra part of another head part (a braid or bun attached to a hair).</summary>

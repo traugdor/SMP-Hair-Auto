@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.4.3</Version>
+    <Version>1.5.0</Version>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
@@ -12,6 +12,13 @@
     <Product>SMP Hair Auto</Product>
     <!-- The .NET 9+ SDK marks the apphost CET-compatible by default; that crashes under MO2 usvfs. -->
     <CETCompat>false</CETCompat>
+    <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="app.ico" />
+    <Resource Include="icon.png" />
+    <Resource Include="banner.jpg" />
+  </ItemGroup>
 
 </Project>

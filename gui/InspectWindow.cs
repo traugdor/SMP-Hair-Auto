@@ -21,10 +21,11 @@ public sealed class InspectWindow : Window
         "If a hair looks wrong in game, open its NIF from the output mod in Outfit Studio, select the flagged bones, and repaint " +
         "the weights (head or spine for hair that should stay still). Save, then press Inspect again.";
 
-    public InspectWindow(string reportPath)
+    /// <summary>The parsed report (done on a worker thread before the window is made).</summary>
+    public sealed record Data(List<InspectRow> Rows, int Hairs, int Problems, int Warnings);
+
+    public static Data Load(string reportPath)
     {
-        Title = $"SMP Hair Auto {MainWindow.Version} - inspected hairs";
-        Width = 1100; Height = 650;
         var rows = new List<InspectRow>();
         int hairs = 0, problems = 0, warnings = 0;
         using (var doc = JsonDocument.Parse(File.ReadAllText(reportPath)))
@@ -46,6 +47,15 @@ public sealed class InspectWindow : Window
             }
         static int Rank(string s) => s switch { "Problem" => 0, "Warning" => 1, _ => 2 };
         rows = rows.OrderBy(r => Rank(r.Severity)).ThenBy(r => r.Hair, StringComparer.OrdinalIgnoreCase).ToList();
+        return new Data(rows, hairs, problems, warnings);
+    }
+
+    public InspectWindow(string reportPath, Data data)
+    {
+        Style = (Style)Application.Current.FindResource("AppWindow");
+        Title = $"SMP Hair Auto {MainWindow.Version} - inspected hairs";
+        Width = 1100; Height = 650;
+        var (rows, hairs, problems, warnings) = (data.Rows, data.Hairs, data.Problems, data.Warnings);
 
         var panel = new DockPanel { Margin = new Thickness(10) };
         var head = new StackPanel();
@@ -59,7 +69,7 @@ public sealed class InspectWindow : Window
         head.Children.Add(new TextBlock
         {
             Text = "Short hairs are a known weak spot: they may need their weights fine-tuned in Outfit Studio. Report: " + reportPath,
-            TextWrapping = TextWrapping.Wrap, Foreground = System.Windows.Media.Brushes.DimGray, Margin = new Thickness(0, 0, 0, 8),
+            TextWrapping = TextWrapping.Wrap, Foreground = App.Res("DimBrush"), Margin = new Thickness(0, 0, 0, 8),
         });
         DockPanel.SetDock(head, Dock.Top);
         panel.Children.Add(head);

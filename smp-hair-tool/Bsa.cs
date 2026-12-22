@@ -176,6 +176,7 @@ internal static class BsaSources
         {
             string bsa = bsas[i];
             if (Path.GetFileNameWithoutExtension(bsa).Contains("Textures", StringComparison.OrdinalIgnoreCase)) continue;
+            Status.Phase($"Reading BSA archives for hair: {i + 1} / {bsas.Count}  {Path.GetFileName(bsa)}");
             try
             {
                 var arc = new BsaArchive(bsa);

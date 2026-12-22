@@ -22,6 +22,11 @@ internal sealed class BakedManifestEntry
     public string Xml { get; set; } = "";
     public string FaceNif { get; set; } = "";
     public string FaceXml { get; set; } = "";
+    /// <summary>The hair's HL twin (a second shape of the same face, converted as a part of the hair): its head part and its NIF (relative to the output mod); empty: none.</summary>
+    public string HlOrigin { get; set; } = "";
+    public string HlId { get; set; } = "";
+    public string HlEdid { get; set; } = "";
+    public string HlNif { get; set; } = "";
     /// <summary>Collider NIFs (relative to meshes\) this NPC's face carries for this hair record; empty: none.</summary>
     public List<string> Colliders { get; set; } = [];
 }
@@ -35,34 +40,50 @@ internal sealed class BakedManifest
 /// <summary>The winning head part and NPC records of the load order.</summary>
 internal sealed class BakedWorld
 {
-    public sealed record Hd((string, uint) Key, string Edid, string Model, uint Type, byte Sex, string From);
+    public sealed record Hd((string, uint) Key, string Edid, string Model, uint Type, byte Sex, string From, List<(string, uint)>? Extras = null);
     public sealed record Np((string, uint) Key, string Origin, string Edid, string Name, List<(string, uint)> Parts, bool Templ, string? Template, bool Female, (string, uint)? Race);
 
     public Dictionary<(string, uint), Hd> Hdpt { get; } = [];
     public Dictionary<(string, uint), Np> Npcs { get; } = [];
+    public RaceHair RaceHair { get; } = new();
+
+    /// <summary>Adds its race's default hair to the parts of every NPC that lists none.</summary>
+    public void AddRaceHair(NpcFaces.FaceFinder faces)
+    {
+        foreach (var n in Npcs.Values.ToList())
+        {
+            var hair = RaceHair.Unlisted(n.Templ, n.Race, n.Female, n.Parts, n.Origin, n.Key.Item2, faces);
+            if (hair.Count > 0) Npcs[n.Key] = n with { Parts = [.. n.Parts, .. hair] };
+        }
+    }
 
     public static string Label(Np n) => (n.Edid.Length > 0 ? n.Edid : n.Key.Item2.ToString("X6")) + (n.Name.Length > 0 && n.Name != n.Edid ? $" ({n.Name})" : "");
 
     public static BakedWorld Load(ModSource src, Action<string> log)
     {
         var w = new BakedWorld();
+        if (src.PluginsTxt == null) { log("Baked hairs: " + ModSource.NoLoadOrder); return w; }
         var order = HairPlugin.LoadOrder(src); var files = HairPlugin.PluginFiles(src);
         foreach (var name in HairPlugin.Implicit.Concat(order).Distinct(StringComparer.OrdinalIgnoreCase)
                      .Where(n => !n.Equals(HairPlugin.PluginName, StringComparison.OrdinalIgnoreCase) && !n.Equals(BakedPlugin.Name, StringComparison.OrdinalIgnoreCase)))
         {
             if (!files.TryGetValue(name, out var path)) continue;
             EspFile f;
-            try { f = EspFile.Read(path, "HDPT", "NPC_"); }
+            try { f = EspFile.Read(path, "HDPT", "NPC_", "RACE"); }
             catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException) { log($"could not read {name}: {ex.Message}"); continue; }
             foreach (var r in f.Records)
             {
+                w.RaceHair.Read(f, r);
+                if (r.Type == "RACE") continue;
                 var key = (f.Owner(r.FormId).ToLowerInvariant(), r.FormId & 0xFFFFFF);
                 if (r.Type == "HDPT")
                 {
-                    if (r.EditorId == null || r.Model == null) { w.Hdpt.Remove(key); continue; }
+                    // A head part with no model is kept: some authors leave a hair head part model-less because the hair exists only baked into the NPC's face.
+                    if (r.EditorId == null) { w.Hdpt.Remove(key); continue; }
                     var pn = r.Subs.FirstOrDefault(s => s.Type == "PNAM" && s.Data.Length == 4);
                     var dt = r.Subs.FirstOrDefault(s => s.Type == "DATA");
-                    w.Hdpt[key] = new Hd(key, r.EditorId, r.Model, pn?.U32 ?? 0, dt is { Data.Length: > 0 } ? dt.Data[0] : (byte)0, name);
+                    w.Hdpt[key] = new Hd(key, r.EditorId, r.Model ?? "", pn?.U32 ?? 0, dt is { Data.Length: > 0 } ? dt.Data[0] : (byte)0, name,
+                        r.Subs.Where(s => s.Type == "HNAM" && s.Data.Length == 4).Select(s => (f.Owner(s.U32).ToLowerInvariant(), s.U32 & 0xFFFFFF)).ToList());
                 }
                 else
                 {
@@ -171,6 +192,7 @@ internal static class BakedHairs
         var mesh = new MeshIndex(src, outMod, noBsa);
         string stage = Path.Combine(outMod, StagingDir);
         var faces = new NpcFaces.FaceFinder(src, outMod);
+        w.AddRaceHair(faces);
         var mine = LoadManifest(outMod);
         var mineKeys = mine.Entries.Select(mine.Key).ToHashSet();
         var mainPatched = NpcFaces.LoadManifest(outMod).Faces.Select(f => (f.Origin.ToLowerInvariant(), f.Id.ToUpperInvariant())).ToHashSet();
@@ -178,7 +200,8 @@ internal static class BakedHairs
         var exists = new Dictionary<(string, uint), bool>();
         bool Baked(BakedWorld.Hd h)
         {
-            if (h.Type != 3 || h.Model.Length == 0) return false;
+            if (h.Type != 3) return false;
+            if (h.Model.Length == 0) return true;     // no model at all: the hair can only exist in the face file
             if (!exists.TryGetValue(h.Key, out var e)) exists[h.Key] = e = mesh.Has(HeadPartIndex.Norm(h.Model));
             return !e;
         }
@@ -231,6 +254,7 @@ internal static class BakedHairs
                 string key = ManifestKey(n, h);
                 if (!shapes.TryGetValue(h.Edid, out int verts))
                 {
+                    if (h.Model.Length == 0) continue;     // a model-less hair the face does not carry: there is no baked hair to list
                     Add(Make(h, $"No shape named {h.Edid} in its face (shapes: {string.Join(", ", shapes.Keys.Take(6))}{(shapes.Count > 6 ? ", ..." : "")})", true, false, 0, faceMod), h, facePath, faceMod);
                     continue;
                 }
@@ -257,6 +281,29 @@ internal static class BakedHairs
     // ------------------------------------------------------------------ convert
 
     private static string Marker(string outMod) => Path.Combine(outMod, ModSource.OutputMarker);
+
+    private static Dictionary<string, int> FaceShapes(string facePath)
+    {
+        var shapes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        using var nif = Nif.Load(facePath);
+        using var all = nif.GetShapes();
+        foreach (var s in all) using (s) shapes[s.name.get()] = s.GetNumVertices();
+        return shapes;
+    }
+
+    /// <summary>
+    /// The hair's HL twin: a head part of the hair's own plugin that the hair record lists as an extra part (or is named like the hair plus "HL")
+    /// and whose shape in the face has exactly the hair's vertex count (a full copy of the hair). A small scalp hairline has fewer vertices, so it is left alone.
+    /// </summary>
+    private static BakedWorld.Hd? HairlineTwin(BakedWorld w, BakedWorld.Hd hair, Dictionary<string, int> shapes)
+    {
+        if (!shapes.TryGetValue(hair.Edid, out int verts)) return null;
+        var cands = new List<BakedWorld.Hd>();
+        foreach (var k in hair.Extras ?? []) if (w.Hdpt.TryGetValue(k, out var x)) cands.Add(x);
+        cands.AddRange(w.Hdpt.Values.Where(h => h.Key.Item1 == hair.Key.Item1 && h.Edid.Equals(hair.Edid + "HL", StringComparison.OrdinalIgnoreCase)));
+        return cands.FirstOrDefault(x => x.Key != hair.Key && !x.Edid.Equals(hair.Edid, StringComparison.OrdinalIgnoreCase)
+                                         && shapes.TryGetValue(x.Edid, out int v) && v == verts);
+    }
 
     /// <summary>A copy of the face NIF with every shape but the hair removed: a hair NIF the converter reads like any other.</summary>
     private static void MakeDummy(string facePath, string keepShape, string dest)
@@ -288,7 +335,9 @@ internal static class BakedHairs
             log($"  skipped {k}: " + (details.TryGetValue(k, out var d2) ? d2.Entry.Status : "no longer a baked-in hair"));
         if (selected.Count == 0) { log("Baked hairs: nothing to convert."); emit?.Invoke(new { Event = "baked-done", Converted = 0, Skipped = 0, Errors = 0, Report = (string?)null, Plugin = (string?)null }); return 0; }
 
-        if (Directory.Exists(stage)) Directory.Delete(stage, true);
+        // The faces Analyze unpacked from archives sit in stage\src: only the output of an earlier run is cleared.
+        foreach (var sub in new[] { "dummy", "out" })
+            if (Directory.Exists(Path.Combine(stage, sub))) Directory.Delete(Path.Combine(stage, sub), true);
         Directory.CreateDirectory(stage);
         Directory.CreateDirectory(outMod);
         File.WriteAllText(Marker(outMod), "{ \"generator\": \"smp-hair-tool\" }");
@@ -302,6 +351,12 @@ internal static class BakedHairs
 
         // ---- 1. one dummy hair NIF per (NPC, hair), cut out of the NPC's own baked face
         var targets = new List<(Detail D, HairNif Nif, string MeshRel)>();
+        var hlOf = new Dictionary<string, (BakedWorld.Hd Hl, string HlRel)>(StringComparer.OrdinalIgnoreCase);
+        var faceShapes = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+        // The dummies are found like any mod's files, so the converter finds a hair's HL twin next to it.
+        var dummyMod = new ModSource.ModEntry(FakeMod, Path.Combine(stage, "dummy"), true, int.MaxValue - 1);
+        Directory.CreateDirectory(dummyMod.Dir);
+        src.Mods.Add(dummyMod);
         var result = new Dictionary<string, (string Status, string Detail)>(StringComparer.OrdinalIgnoreCase);
         var converted = new Dictionary<string, ConvertResult>(StringComparer.OrdinalIgnoreCase);
         emit?.Invoke(new { Event = "phase", Text = "Baked hairs: cutting the hairs out of the faces..." });
@@ -317,16 +372,37 @@ internal static class BakedHairs
             // The hair's own sex picks which collider head part the XML declares (see HairPlugin.ExtrasFor).
             HeadPartIndex.Sexes[HeadPartIndex.Norm(nif.MeshPath)] = d.Hair.Sex;
             HeadPartIndex.EditorIds[HeadPartIndex.Norm(nif.MeshPath)] = [d.Hair.Edid];
+            // The HL twin becomes "<hair>Hl.nif" next to the hair NIF: the converter takes it as the hair's part and shares the hair's XML.
+            string hlDest = Path.Combine(stage, "dummy", "meshes", HairDir, Path.GetFileNameWithoutExtension(name) + "Hl.nif");
+            try
+            {
+                if (!faceShapes.TryGetValue(d.FacePath!, out var shapes)) faceShapes[d.FacePath!] = shapes = FaceShapes(d.FacePath!);
+                if (HairlineTwin(w, d.Hair, shapes) is { } hl)
+                {
+                    MakeDummy(d.FacePath!, hl.Edid, hlDest);
+                    string hlRel = Path.Combine(HairDir, Path.GetFileName(hlDest));
+                    HeadPartIndex.Sexes[HeadPartIndex.Norm(Path.Combine("meshes", hlRel))] = hl.Sex;
+                    HeadPartIndex.EditorIds[HeadPartIndex.Norm(Path.Combine("meshes", hlRel))] = [hl.Edid];
+                    hlOf[d.Entry.Key] = (hl, hlRel);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException or NullReferenceException)
+            {
+                try { if (File.Exists(hlDest)) File.Delete(hlDest); } catch (IOException) { }
+                log($"  {d.Entry.Key}: no HL twin cut out ({ex.Message})");
+            }
             targets.Add((d, nif, meshRel));
         }
 
         // ---- 2. convert the dummies like any hair
+        Status.Phase($"Baked hairs: converting {targets.Count} hair(s)...");
         emit?.Invoke(new { Event = "baked-start", Total = targets.Count });
-        ConvertResult ConvertOne(HairNif t)
+        ConvertResult ConvertOne(HairNif t, string key)
         {
             try
             {
-                var r = proc.Convert(t);
+                // Under the watchdog (Status.RunHair): a hair that never finishes is given up on instead of hanging the run.
+                var r = Status.RunHair(key, t.FullPath, () => proc.Convert(t));
                 return r;
             }
             catch (Exception ex) { return new ConvertResult { Source = t.FullPath, Error = $"{ex.GetType().Name}: {ex.Message}" }; }
@@ -352,7 +428,7 @@ internal static class BakedHairs
             {
                 if (cancelled()) return;
                 lock (io) emit?.Invoke(new { Event = "baked-hair", Index = ++started, Total = targets.Count, Hair = targets[i].D.Entry.Key });
-                Done(i, ConvertOne(targets[i].Nif));
+                Done(i, ConvertOne(targets[i].Nif, targets[i].D.Entry.Key));
             });
         }
         else
@@ -360,11 +436,13 @@ internal static class BakedHairs
             {
                 if (cancelled()) break;
                 emit?.Invoke(new { Event = "baked-hair", Index = ++started, Total = targets.Count, Hair = targets[i].D.Entry.Key });
-                Done(i, ConvertOne(targets[i].Nif));
+                Done(i, ConvertOne(targets[i].Nif, targets[i].D.Entry.Key));
             }
+        src.Mods.Remove(dummyMod);
         if (cancelled()) { emit?.Invoke(new { Event = "cancelled", Done = finished }); log("Cancelled: the hairs converted so far are baked into their faces; the rest were not started."); }
         _ = xsd;
 
+        Status.Phase("Baked hairs: preparing to bake the hairs back into the faces...");
         // ---- 3. bake each NPC's converted hairs back into its face
         var manifest = LoadManifest(outMod);
         var runKeys = targets.Select(t => ManifestKey(t.D.Npc, t.D.Hair)).ToHashSet();
@@ -412,6 +490,7 @@ internal static class BakedHairs
             var npc = g.First().D.Npc;
             npcIndex++;
             emit?.Invoke(new { Event = "npc", Index = npcIndex, Total = groups.Count, Npc = BakedWorld.Label(npc) });
+            using var working = Status.Working("NPC " + BakedWorld.Label(npc));
             void FailAll(string why, string status = "skipped")
             {
                 foreach (var t in g) result[t.D.Entry.Key] = (status, why);
@@ -428,7 +507,12 @@ internal static class BakedHairs
                 string sNif = Path.Combine(stage, "out", relNif), sXml = Path.Combine(stage, "out", relXml);
 
                 hdptModel.Clear();
-                foreach (var t in g) hdptModel[t.D.Hair.Edid] = HeadPartIndex.Norm(t.Nif.MeshPath);
+                foreach (var t in g)
+                {
+                    hdptModel[t.D.Hair.Edid] = HeadPartIndex.Norm(t.Nif.MeshPath);
+                    if (hlOf.TryGetValue(t.D.Entry.Key, out var hh) && File.Exists(Path.Combine(outMod, "meshes", hh.HlRel)))
+                        hdptModel[hh.Hl.Edid] = HeadPartIndex.Norm(Path.Combine("meshes", hh.HlRel));
+                }
                 // The colliders: the NPC's main hair, when its record lists them.
                 var colliderList = new List<FaceCollider>();
                 var mainT = g.FirstOrDefault(t => t.D.Entry.Main && colliderSet.ContainsKey(t.D.Hair.Key));
@@ -470,6 +554,10 @@ internal static class BakedHairs
                         HdptOrigin = t.D.Hair.Key.Item1, HdptId = t.D.Hair.Key.Item2.ToString("X6"),
                         Nif = Path.GetRelativePath(outMod, r.Output!), Xml = r.Xml == null ? "" : Path.GetRelativePath(outMod, r.Xml),
                         FaceNif = relNif, FaceXml = relXml,
+                        HlOrigin = hlOf.TryGetValue(t.D.Entry.Key, out var hl) && hdptModel.ContainsKey(hl.Hl.Edid) ? hl.Hl.Key.Item1 : "",
+                        HlId = hlOf.TryGetValue(t.D.Entry.Key, out var hl2) && hdptModel.ContainsKey(hl2.Hl.Edid) ? hl2.Hl.Key.Item2.ToString("X6") : "",
+                        HlEdid = hlOf.TryGetValue(t.D.Entry.Key, out var hl3) && hdptModel.ContainsKey(hl3.Hl.Edid) ? hl3.Hl.Edid : "",
+                        HlNif = hlOf.TryGetValue(t.D.Entry.Key, out var hl4) && hdptModel.ContainsKey(hl4.Hl.Edid) ? Path.Combine("meshes", hl4.HlRel) : "",
                         Colliders = ReferenceEquals(t.D, mainT.D) ? mainColliders : [],
                     });
                     result[t.D.Entry.Key] = ("converted", $"{(bsver == 83 ? "old (LE) format" : "SE format")}; hair {t.D.Hair.Edid}" + (colliderList.Count > 0 && ReferenceEquals(t.D, mainT.D) ? $"; colliders {string.Join(", ", pr.ColliderShapes)}" : "; no colliders"));
@@ -486,7 +574,7 @@ internal static class BakedHairs
         foreach (var e in replaced)
         {
             if (okNow.Contains(manifest.Key(e)) && staged.Any(s => s.Entries.Any(x => manifest.Key(x) == manifest.Key(e)))) continue;
-            foreach (var rel in new[] { e.FaceNif, e.FaceXml, e.Nif, e.Xml })
+            foreach (var rel in new[] { e.FaceNif, e.FaceXml, e.Nif, e.Xml, e.HlNif })
                 try { string p = Path.Combine(outMod, rel); if (rel.Length > 0 && File.Exists(p)) File.Delete(p); } catch (IOException) { }
         }
         foreach (var s in staged)
@@ -514,7 +602,7 @@ internal static class BakedHairs
             if (!HairPlugin.LoadOrder(src).Contains(BakedPlugin.Name, StringComparer.OrdinalIgnoreCase))
                 log($"    WARNING: {BakedPlugin.Name} is not enabled in the MO2 profile; tick it in the Plugins tab or the colliders will not load.");
         }
-        else log($"No {BakedPlugin.Name} written: no baked hair gets colliders.");
+        else log($"No {BakedPlugin.Name} written: no baked hair was converted.");
 
         // ---- 6. report
         foreach (var t in selected) if (!result.ContainsKey(t.Entry.Key)) result[t.Entry.Key] = ("skipped", "not started (cancelled)");
@@ -549,13 +637,23 @@ internal static class BakedPlugin
         var notes = new List<string>();
         var byMesh = available.GroupBy(c => c.MeshRel, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var want = new Dictionary<(string, uint), List<ColliderBuilder.ColliderNif>>();
-        foreach (var e in manifest.Entries.Where(e => e.Colliders.Count > 0 && e.HdptId.Length > 0))
+        // The model each rebuilt head part gets: the first wearer's converted NIF (every face carries its own rig; the record's model is the hair that was missing).
+        var models = new Dictionary<(string, uint), string>();
+        static string ModelOf(string nif) => nif.StartsWith("meshes\\", StringComparison.OrdinalIgnoreCase) ? nif[7..] : nif;
+        foreach (var e in manifest.Entries.Where(e => e.HdptId.Length > 0).OrderBy(e => e.Origin, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.NpcId))
         {
             var key = (e.HdptOrigin.ToLowerInvariant(), Convert.ToUInt32(e.HdptId, 16));
-            if (want.ContainsKey(key)) continue;
+            if (e.Nif.Length > 0 && !models.ContainsKey(key)) models[key] = ModelOf(e.Nif);
+            if (e.HlId.Length > 0)
+            {
+                var hk = (e.HlOrigin.ToLowerInvariant(), Convert.ToUInt32(e.HlId, 16));
+                if (e.HlNif.Length > 0 && !models.ContainsKey(hk)) models[hk] = ModelOf(e.HlNif);
+                if (!want.ContainsKey(hk)) want[hk] = [];
+            }
+            if (want.TryGetValue(key, out var have) && have.Count > 0) continue;
             var list = e.Colliders.Where(byMesh.ContainsKey).Select(m => byMesh[m]).ToList();
             if (list.Count != e.Colliders.Count) notes.Add($"{e.Hair}: a collider NIF of an earlier run is no longer available");
-            if (list.Count > 0) want[key] = list;
+            want[key] = list;
         }
         if (want.Count == 0) { if (File.Exists(path)) File.Delete(path); return null; }
 
@@ -582,7 +680,7 @@ internal static class BakedPlugin
             foreach (var s in rec.Subs.Where(s => FormIdSubs.Contains(s.Type) && s.Data.Length == 4)) needed.Add(file.Owner(s.U32));
         }
         var colliders = targets.SelectMany(kv => kv.Value).DistinctBy(c => c.MeshRel).OrderBy(c => c.Level).ThenBy(c => c.MeshRel).ToList();
-        var ube = Ube.PluginLists(src, colliders);
+        var ube = colliders.Count > 0 ? Ube.PluginLists(src, colliders) : null;
         if (ube != null) needed.UnionWith(ube.Masters);
         var loadIndex = HairPlugin.Implicit.Concat(order).Select((n, i) => (n, i)).GroupBy(x => x.n, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First().i, StringComparer.OrdinalIgnoreCase);
         var masters = needed.OrderBy(m => loadIndex.GetValueOrDefault(m, int.MaxValue)).ThenBy(m => m, StringComparer.OrdinalIgnoreCase).ToList();
@@ -623,6 +721,19 @@ internal static class BakedPlugin
         {
             var (rec, file) = winning[kv.Key];
             var subs = rec.Subs.Select(s => FormIdSubs.Contains(s.Type) && s.Data.Length == 4 ? new Subrecord(s.Type, BitConverter.GetBytes(Remap(file, s.U32))) : s).ToList();
+            if (models.TryGetValue(kv.Key, out var model))
+            {
+                subs.RemoveAll(s => s.Type is "MODT" or "MODC" or "MODS" or "MODF");
+                var modl = new Subrecord("MODL", EspWriter.Z(model));
+                int m = subs.FindIndex(s => s.Type == "MODL");
+                if (m >= 0) subs[m] = modl;
+                else
+                {
+                    int after = subs.FindIndex(s => s.Type == "FULL");
+                    if (after < 0) after = subs.FindIndex(s => s.Type == "EDID");
+                    subs.Insert(after + 1, modl);
+                }
+            }
             int at = subs.FindLastIndex(s => s.Type == "HNAM");
             if (at < 0) at = subs.FindIndex(s => s.Type == "PNAM");
             at = at < 0 ? subs.Count : at + 1;
@@ -634,7 +745,7 @@ internal static class BakedPlugin
             records.Add(new EspRecord { Type = "HDPT", FormId = Remap(file, rec.FormId), Flags = rec.Flags, VersionControl = 0, FormVersion = rec.FormVersion, VersionControl2 = 0, Subs = subs });
             overridden.Add($"{rec.EditorId} [{file.Owner(rec.FormId)} {rec.FormId & 0xFFFFFF:X6}] from {file.Name}");
         }
-        EspWriter.Write(path, masters, records, light: false, "smp-hair-tool", "SMP physics for hair baked into NPC faces: adds the generated colliders as extra head parts.");
+        EspWriter.Write(path, masters, records, light: false, "smp-hair-tool", "SMP physics for hair baked into NPC faces: gives the model-less hair head parts the generated hair NIFs and adds the colliders as extra head parts.");
         ids.Save(outMod);
         return new HairPlugin.Result(path, overridden, notes);
     }

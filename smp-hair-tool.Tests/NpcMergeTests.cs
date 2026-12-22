@@ -39,14 +39,13 @@ public class NpcMergeTests
     }
 
     [Fact]
-    public void Merge_KeepsTheSecondPartsDefaultsAndConstraintGroups_EvenWhenIdenticalToTheFirstParts()
+    public void Merge_KeepsTheSecondPartsBonesAndConstraintGroups_AndWritesAnIdenticalDefaultOnce()
     {
         var m = NpcFacePatcher.Merge(Part("hair", "head", "hair root-1"), Part("hairline", "head", "hairline L000-1"));
         var order = Order(m);
-        Assert.Equal(2, order.Count(x => x == "bone-default"));
-        Assert.Equal(2, order.Count(x => x == "generic-constraint-default"));
+        Assert.Single(order, "bone-default");               // identical to the first part's: the second part's bones are read under it
+        Assert.Single(order, "generic-constraint-default");
         Assert.Equal(2, order.Count(x => x == "constraint-group"));
-        // the second part's chain bone sits after the second default, its group after the second constraint default
         int d2 = order.LastIndexOf("bone-default");
         Assert.True(order.IndexOf("bone:hairline chain-2") > d2);
         Assert.True(order.LastIndexOf("constraint-group") > order.LastIndexOf("generic-constraint-default"));
@@ -87,5 +86,52 @@ public class NpcMergeTests
         Assert.Contains("hairline L000-1", anchors);
         Assert.True(NpcFacePatcher.AnchorsBeforeDefault(m, anchors));
         Assert.Single(Order(m), "bone:hair chain-2");
+    }
+
+    [Fact]
+    public void Merge_PutsEveryBoneBeforeEveryShape_EvenWhenTheFirstXmlAlreadyListsTheSecondPartsShape()
+    {
+        // The shared XML of a hair group lists its parts' shapes (here "acc") but declares only its own bones.
+        var a = Part("hair", "head", "hair root-1");
+        a.Root!.Add(new XElement("per-vertex-shape", new XAttribute("name", "acc")));
+        var b = Part("acc", "head", "acc root-1");
+        var order = Order(NpcFacePatcher.Merge(a, b));
+        int lastBone = order.FindLastIndex(x => x.StartsWith("bone:"));
+        Assert.True(order.IndexOf("per-vertex-shape") > lastBone);
+        Assert.Equal(2, order.Count(x => x == "per-vertex-shape"));   // hair, acc: no duplicate
+        Assert.Contains("bone:acc chain-2", order);
+    }
+
+    [Fact]
+    public void Merge_DropsAConstraintGroupThatIsIdenticalToOneAlreadyThere()
+    {
+        var m = Order(NpcFacePatcher.Merge(Part("hair", "head", "hair root-1"), Part("hair", "head", "hair root-1")));
+        Assert.Single(m, "constraint-group");
+        Assert.Single(m, "bone-default");
+        Assert.Single(m, "generic-constraint-default");
+    }
+
+    [Fact]
+    public void Merge_KeepsADifferingSecondDefaultAboveTheBonesItGoverns()
+    {
+        var a = Part("hair", "head", "hair root-1");
+        var b = Part("acc", "head", "acc root-1");
+        b.Root!.Element("bone-default")!.Element("mass")!.Value = "0.9";
+        var m = NpcFacePatcher.Merge(a, b);
+        var els = m.Root!.Elements().ToList();
+        int d2 = els.FindLastIndex(e => e.Name == "bone-default");
+        Assert.Equal("0.9", els[d2].Element("mass")!.Value);
+        Assert.Equal("acc chain-2", (string)els[d2 + 1].Attribute("name")!);
+        Assert.True(SmpXmlSystem.ShapesLast(m));
+    }
+
+    [Fact]
+    public void Normalize_MovesShapesBelowBonesAndConstraints()
+    {
+        var d = Part("hair", "head", "hair root-1");
+        var shape = d.Root!.Element("per-vertex-shape")!; shape.Remove();
+        d.Root.AddFirst(shape);
+        Assert.False(SmpXmlSystem.ShapesLast(d));
+        Assert.True(SmpXmlSystem.ShapesLast(SmpXmlSystem.Normalize(d)));
     }
 }

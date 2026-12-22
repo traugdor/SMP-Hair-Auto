@@ -54,11 +54,11 @@ public sealed class BakedWindow : Window
     private readonly Func<List<string>> _convertArgs;
     private readonly string _engine;
     private readonly string _reports;
-    private readonly ObservableCollection<BakedItem> _include = [];
-    private readonly ObservableCollection<BakedItem> _exclude = [];
+    private ObservableCollection<BakedItem> _include = [];
+    private ObservableCollection<BakedItem> _exclude = [];
     private readonly DataGrid _includeGrid = NewGrid(), _excludeGrid = NewGrid();
     private readonly TextBox _search = new() { Width = 320 };
-    private readonly TextBlock _counts = new() { Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Foreground = System.Windows.Media.Brushes.DimGray };
+    private readonly TextBlock _counts = new() { Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Foreground = App.Res("DimBrush") };
     private readonly CheckBox _short = new() { Content = "Convert short hairs", Margin = new Thickness(0, 0, 16, 0), ToolTip = "Off: short hair (under 30 units, rigged strand by strand) is skipped, except hairs you moved to Include by hand. Short-hair results may need the weights fine-tuned in Outfit Studio." };
     private readonly CheckBox _stress = new() { Content = "Run stress test (short hair)", Margin = new Thickness(0, 0, 16, 0) };
     private readonly CheckBox _cores = new() { Content = "Use all CPU cores (parallel)", Margin = new Thickness(0, 0, 16, 0), ToolTip = "Converts one hair per CPU core at the same time. The PC can become sluggish until it finishes." };
@@ -68,17 +68,24 @@ public sealed class BakedWindow : Window
     private readonly ProgressBar _progress = new() { Height = 18, Minimum = 0, Maximum = 1 };
     private readonly TextBlock _progressText = new() { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, FontSize = 11 };
     private readonly TextBox _log = new() { IsReadOnly = true, FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 11, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
-    private Process? _running;
+    private readonly EngineRunner _runner;
+    private readonly LogBox _logBox;
+    private readonly System.Windows.Threading.DispatcherTimer _searchTimer;
+    private Dictionary<string, BakedItem> _byKey = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>A job of this window itself (reading the scan) is going.</summary>
+    private bool _busy;
+    private (int Converted, int Skipped, int Errors)? _done;
 
     private static DataGrid NewGrid() => new()
     {
         AutoGenerateColumns = false, IsReadOnly = true, SelectionMode = DataGridSelectionMode.Extended, HeadersVisibility = DataGridHeadersVisibility.Column,
-        GridLinesVisibility = DataGridGridLinesVisibility.None, AlternatingRowBackground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF6, 0xF7, 0xF9)),
+        GridLinesVisibility = DataGridGridLinesVisibility.None, 
     };
 
     public BakedWindow(Settings settings, Func<List<string>> sourceArgs, Func<List<string>> convertArgs, string engine, string reportsDir)
     {
         _settings = settings; _sourceArgs = sourceArgs; _convertArgs = convertArgs; _engine = engine; _reports = reportsDir;
+        Style = (Style)Application.Current.FindResource("AppWindow");
         Title = $"SMP Hair Auto {MainWindow.Version} - baked hairs";
         Width = 1200; Height = 820; MinWidth = 900; MinHeight = 560;
         _short.IsChecked = settings.BakedConvertShort; _stress.IsChecked = settings.BakedStress; _cores.IsChecked = settings.BakedParallel;
@@ -95,7 +102,7 @@ public sealed class BakedWindow : Window
         var warn = new TextBlock
         {
             Text = "WARNING: THIS FEATURE IS VERY EXPERIMENTAL AND MAY HAVE UNPREDICTABLE RESULTS.",
-            FontWeight = FontWeights.Bold, Foreground = System.Windows.Media.Brushes.Firebrick, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6),
+            FontWeight = FontWeights.Bold, Foreground = App.Res("BadBrush"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6),
         };
         DockPanel.SetDock(warn, Dock.Top); root.Children.Add(warn);
         DockPanel.SetDock(head, Dock.Top); root.Children.Add(head);
@@ -136,10 +143,14 @@ public sealed class BakedWindow : Window
         root.Children.Add(lists);
         Content = root;
 
-        _includeGrid.ItemsSource = _include; _excludeGrid.ItemsSource = _exclude;
-        CollectionViewSource.GetDefaultView(_include).Filter = Matches;
-        CollectionViewSource.GetDefaultView(_exclude).Filter = Matches;
-        _search.TextChanged += (_, _) => { CollectionViewSource.GetDefaultView(_include).Refresh(); CollectionViewSource.GetDefaultView(_exclude).Refresh(); };
+        _logBox = new LogBox(_log);
+        _runner = new EngineRunner(Dispatcher, engine, MainWindow.Version, Append, ApplyStatus);
+        EngineRunner.AnyRunningChanged += UpdateCounts;
+        Closed += (_, _) => EngineRunner.AnyRunningChanged -= UpdateCounts;
+        _searchTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromMilliseconds(250) };
+        _searchTimer.Tick += (_, _) => { _searchTimer.Stop(); CollectionViewSource.GetDefaultView(_include).Refresh(); CollectionViewSource.GetDefaultView(_exclude).Refresh(); };
+        BindLists();
+        _search.TextChanged += (_, _) => { _searchTimer.Stop(); _searchTimer.Start(); };
         toExclude.Click += (_, _) => Move(_includeGrid.SelectedItems.Cast<BakedItem>(), include: false);
         toInclude.Click += (_, _) => Move(_excludeGrid.SelectedItems.Cast<BakedItem>(), include: true);
         _includeGrid.MouseDoubleClick += (_, _) => Move(_includeGrid.SelectedItems.Cast<BakedItem>(), include: false);
@@ -149,8 +160,16 @@ public sealed class BakedWindow : Window
         _convertButton.Click += async (_, _) => await ConvertIncluded();
         _cancelButton.Click += (_, _) =>
         {
-            try { _running?.StandardInput.WriteLine("cancel"); Append("Cancelling after the current hair..."); }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException) { }
+            switch (_runner.RequestCancel())
+            {
+                case CancelOutcome.Requested:
+                    _cancelButton.Content = "Stop now";
+                    Append("Cancel requested: the hair in progress is finished, what is converted is baked and the plugin is written for it. Press \"Stop now\" to end smp-hair-tool.exe immediately.");
+                    break;
+                case CancelOutcome.Stopped:
+                    Append("Stopped: smp-hair-tool.exe was ended.");
+                    break;
+            }
         };
         _short.Click += (_, _) =>
         {
@@ -189,21 +208,53 @@ public sealed class BakedWindow : Window
                                                       h.Origin.Contains(q, StringComparison.OrdinalIgnoreCase) || h.Status.Contains(q, StringComparison.OrdinalIgnoreCase));
     }
 
+    private bool Busy => _busy || EngineRunner.AnyRunning;
+
     private void UpdateCounts()
     {
         _counts.Text = $"{_include.Count} included, {_exclude.Count} excluded";
-        _convertButton.IsEnabled = _running == null && _include.Count > 0;
+        bool idle = !Busy;
+        _scanButton.IsEnabled = idle;
+        _convertButton.IsEnabled = idle && _include.Count > 0;
+        _cancelButton.IsEnabled = _runner.IsRunning;
+        if (!_runner.IsRunning) _cancelButton.Content = "Cancel";
+    }
+
+    private void BindLists()
+    {
+        _includeGrid.ItemsSource = _include; _excludeGrid.ItemsSource = _exclude;
+        CollectionViewSource.GetDefaultView(_include).Filter = Matches;
+        CollectionViewSource.GetDefaultView(_exclude).Filter = Matches;
+    }
+
+    /// <summary>Replaces both lists at once (one binding change, not thousands of add events).</summary>
+    private void SetLists(List<BakedItem> include, List<BakedItem> exclude)
+    {
+        _include = new ObservableCollection<BakedItem>(include);
+        _exclude = new ObservableCollection<BakedItem>(exclude);
+        _byKey = new Dictionary<string, BakedItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var h in include.Concat(exclude)) _byKey[h.Key] = h;
+        BindLists();
+        UpdateCounts();
     }
 
     private void Move(IEnumerable<BakedItem> items, bool include)
     {
+        if (Busy) return;
         int locked = 0;
+        var moving = new List<BakedItem>();
         foreach (var h in items.ToList())
         {
             if (include && h.Locked) { locked++; continue; }
-            (include ? _exclude : _include).Remove(h);
-            (include ? _include : _exclude).Add(h);
+            moving.Add(h);
             if (include == h.DefaultInclude) _settings.BakedManual.Remove(h.Key); else _settings.BakedManual[h.Key] = include;
+        }
+        if (moving.Count > 0)
+        {
+            var set = new HashSet<BakedItem>(moving);
+            var from = (include ? _exclude : _include).Where(h => !set.Contains(h)).ToList();
+            var to = (include ? _include : _exclude).Concat(moving).ToList();
+            if (include) SetLists(to, from); else SetLists(from, to);
         }
         if (locked > 0) MessageBox.Show(this, $"{locked} hair(s) cannot be converted (see the reason in the Exclude list) and stay excluded.", "SMP Hair Auto");
         UpdateCounts();
@@ -211,161 +262,170 @@ public sealed class BakedWindow : Window
 
     private void Reset()
     {
+        if (Busy) return;
         _settings.BakedManual.Clear();
-        var all = _include.Concat(_exclude).ToList();
-        _include.Clear(); _exclude.Clear();
-        foreach (var h in all.OrderBy(h => h.Npc, StringComparer.OrdinalIgnoreCase).ThenBy(h => h.Hair, StringComparer.OrdinalIgnoreCase)) (h.DefaultInclude ? _include : _exclude).Add(h);
-        UpdateCounts();
+        var all = _include.Concat(_exclude).OrderBy(h => h.Npc, StringComparer.OrdinalIgnoreCase).ThenBy(h => h.Hair, StringComparer.OrdinalIgnoreCase).ToList();
+        SetLists(all.Where(h => h.DefaultInclude).ToList(), all.Where(h => !h.DefaultInclude).ToList());
+    }
+
+    private void ApplyStatus(StatusInfo s)
+    {
+        _progress.IsIndeterminate = s.Indeterminate;
+        _progress.Maximum = Math.Max(1, s.Max);
+        if (!s.Indeterminate) _progress.Value = Math.Min(s.Value, _progress.Maximum);
+        _progressText.Text = s.Text;
+        _progressText.ToolTip = s.Text;
+        _progressText.Foreground = s.Warn ? App.Res("WarnBrush") : App.Res("TextBrush");
+    }
+
+    private void ShowFinal(string text, bool ok)
+    {
+        _progress.IsIndeterminate = false;
+        _progress.Maximum = 1;
+        _progress.Value = ok ? 1 : 0;
+        _progressText.Text = text;
+        _progressText.ToolTip = text;
+        _progressText.Foreground = ok ? App.Res("TextBrush") : App.Res("BadBrush");
     }
 
     private async Task Scan()
     {
-        Directory.CreateDirectory(_reports);
-        string json = Path.Combine(_reports, "gui-baked-scan.json");
-        var args = new List<string> { "baked-scan", "--progress" };
-        args.AddRange(_sourceArgs());
-        args.Add("--out"); args.Add(json);
-        SetBusy(true, "Scanning for baked hairs...");
-        _progress.IsIndeterminate = true;
-        int code = await RunEngine(args, ev =>
-        {
-            if (Kind(ev) == "phase") _progressText.Text = ev.GetProperty("Text").GetString() ?? "";
-        });
-        _progress.IsIndeterminate = false;
-        SetBusy(false, "");
-        if (code != 0 || !File.Exists(json)) { Append($"Scan failed (exit code {code})."); return; }
-        var rows = JsonSerializer.Deserialize<List<BakedScanRow>>(File.ReadAllText(json), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
-        _include.Clear(); _exclude.Clear();
-        foreach (var r in rows.OrderBy(r => r.Npc, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Hair, StringComparer.OrdinalIgnoreCase))
-        {
-            var item = new BakedItem { Key = r.Key, Npc = r.Npc, Hair = r.Hair, Origin = r.Origin, Model = r.Model, Status = r.Status, Locked = r.Locked, DefaultInclude = r.DefaultInclude };
-            bool inc = !r.Locked && _settings.BakedManual.TryGetValue(r.Key, out var m) ? m : r.DefaultInclude;
-            (inc ? _include : _exclude).Add(item);
-        }
-        Append($"Scan: {_include.Count} baked hairs to convert, {_exclude.Count} left alone.");
+        if (Busy) return;
+        _busy = true;
         UpdateCounts();
+        try
+        {
+            Directory.CreateDirectory(_reports);
+            string json = Path.Combine(_reports, "gui-baked-scan.json");
+            var args = new List<string> { "baked-scan", "--progress" };
+            args.AddRange(_sourceArgs());
+            args.Add("--out"); args.Add(json);
+            var t0 = DateTime.UtcNow.AddSeconds(-2);
+            var res = await _runner.RunAsync(args, gracefulCancel: false);
+            if (!res.Started) { ShowFinal(res.Problem ?? "Could not start smp-hair-tool.exe.", false); return; }
+            if (res.Problem != null) Append("WARNING: " + res.Problem);
+            string failure = res.Killed ? "Scan stopped: smp-hair-tool.exe was ended before it finished."
+                : res.ExitCode != 0 ? $"Scan failed (exit code {res.ExitCode}){(res.Error != null ? ": " + res.Error : "")}."
+                : !res.Finished ? "Scan failed: smp-hair-tool.exe ended without reporting that the scan was complete."
+                : !File.Exists(json) || File.GetLastWriteTimeUtc(json) < t0 ? "Scan failed: the scan report was not written."
+                : "";
+            if (failure.Length > 0) { Append(failure); ShowFinal(failure, false); return; }
+            _progress.IsIndeterminate = true;
+            _progressText.Text = "Reading the scan report...";
+            var manual = new Dictionary<string, bool>(_settings.BakedManual, StringComparer.OrdinalIgnoreCase);
+            (List<BakedItem> Inc, List<BakedItem> Exc) lists;
+            try
+            {
+                lists = await Task.Run(() =>
+                {
+                    List<BakedScanRow> rows;
+                    using (var fs = File.OpenRead(json))
+                        rows = JsonSerializer.Deserialize<List<BakedScanRow>>(fs, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+                    var inc = new List<BakedItem>(); var exc = new List<BakedItem>();
+                    foreach (var r in rows.OrderBy(r => r.Npc, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Hair, StringComparer.OrdinalIgnoreCase))
+                    {
+                        var item = new BakedItem { Key = r.Key, Npc = r.Npc, Hair = r.Hair, Origin = r.Origin, Model = r.Model, Status = r.Status, Locked = r.Locked, DefaultInclude = r.DefaultInclude };
+                        bool include = !r.Locked && manual.TryGetValue(r.Key, out var m) ? m : r.DefaultInclude;
+                        (include ? inc : exc).Add(item);
+                    }
+                    return (inc, exc);
+                });
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                Append($"The scan report could not be read: {ex.Message}");
+                ShowFinal("The scan report could not be read.", false);
+                return;
+            }
+            SetLists(lists.Inc, lists.Exc);
+            string done = $"Scan done: {_include.Count} baked hairs to convert, {_exclude.Count} left alone.";
+            Append(done);
+            ShowFinal(done, true);
+        }
+        finally { _busy = false; UpdateCounts(); }
     }
 
     private async Task ConvertIncluded()
     {
-        if (_include.Count == 0) return;
-        Directory.CreateDirectory(_reports);
-        string list = Path.Combine(_reports, "gui-baked-list.txt");
-        File.WriteAllLines(list, _include.Select(h => h.Key));
-        foreach (var h in _include) h.Result = "queued";
-        var args = new List<string> { "baked-convert", "--list", list, "--progress", "--stdin-cancel" };
-        args.AddRange(_sourceArgs());
-        args.AddRange(_convertArgs());
-        if (_short.IsChecked != true)
+        if (Busy || _include.Count == 0) return;
+        _busy = true;
+        UpdateCounts();
+        try
         {
-            string always = Path.Combine(_reports, "gui-baked-always-convert.txt");
-            File.WriteAllLines(always, _settings.BakedManual.Where(kv => kv.Value).Select(kv => kv.Key));
-            args.Add("--no-short-hair"); args.Add("--always-convert"); args.Add(always);
-            Append("Short hairs are skipped (tick \"Convert short hairs\" to convert them); hairs you moved to Include by hand are converted.");
+            Directory.CreateDirectory(_reports);
+            string list = Path.Combine(_reports, "gui-baked-list.txt");
+            var items = _include.ToList();
+            File.WriteAllLines(list, items.Select(h => h.Key));
+            foreach (var h in items) h.Result = "queued";
+            var args = new List<string> { "baked-convert", "--list", list, "--progress", "--stdin-cancel" };
+            args.AddRange(_sourceArgs());
+            args.AddRange(_convertArgs());
+            if (_short.IsChecked != true)
+            {
+                string always = Path.Combine(_reports, "gui-baked-always-convert.txt");
+                File.WriteAllLines(always, _settings.BakedManual.Where(kv => kv.Value).Select(kv => kv.Key));
+                args.Add("--no-short-hair"); args.Add("--always-convert"); args.Add(always);
+                Append("Short hairs are skipped (tick \"Convert short hairs\" to convert them); hairs you moved to Include by hand are converted.");
+            }
+            if (_stress.IsChecked == true) args.Add("--stress-test");
+            if (_cores.IsChecked == true) { args.Add("--parallel"); Append($"Converting on all {Environment.ProcessorCount} CPU cores: the PC may be sluggish or unusable until the conversion finishes."); }
+            _done = null;
+            var res = await _runner.RunAsync(args, gracefulCancel: true, OnEvent);
+            if (!res.Started) { ShowFinal(res.Problem ?? "Could not start smp-hair-tool.exe.", false); foreach (var h in items) h.Result = ""; return; }
+            if (res.Problem != null) Append("WARNING: " + res.Problem);
+            // A hair the engine never reported on does not keep saying "queued" / "converting...".
+            int unresolved = 0;
+            foreach (var h in items)
+                if (h.Result is "queued" or "converting...")
+                {
+                    unresolved++;
+                    h.Result = res.Cancelled ? "not converted (stopped before it was reached)" : "no result (the engine ended before reaching it)";
+                }
+            foreach (var h in items) if (h.Result == "converted, baking...") h.Result = res.Finished && !res.Killed ? "converted and baked" : "converted (the run was stopped before baking finished)";
+            string final = res.Killed ? "Stopped: smp-hair-tool.exe was ended before it finished; run Convert again to finish."
+                : _done is not { } c ? (res.ExitCode == 0 ? "smp-hair-tool.exe ended without reporting a result: check the log." : $"smp-hair-tool.exe stopped (exit code {res.ExitCode}){(res.Error != null ? ": " + res.Error : "")}.")
+                : $"Done: {c.Converted} converted, {c.Skipped} skipped, {c.Errors} errors" + (res.Cancelled ? " - stopped early" : unresolved > 0 ? $" - {unresolved} without a result" : "") + (res.ExitCode > 1 ? $" (exit code {res.ExitCode})" : "");
+            ShowFinal(final, res.ExitCode == 0 && res.Finished && !res.Cancelled && unresolved == 0);
+            Append(final);
+            Append("Enable the output mod and SMPHairAutoBakedOverrides.esp in MO2 (the plugin last, the output mod BELOW your NPC and hair mods), or install the output folder as a mod in Vortex.");
         }
-        if (_stress.IsChecked == true) args.Add("--stress-test");
-        if (_cores.IsChecked == true) { args.Add("--parallel"); Append($"Converting on all {Environment.ProcessorCount} CPU cores: the PC may be sluggish or unusable until the conversion finishes."); }
-        _progress.Value = 0; _progress.Maximum = Math.Max(1, _include.Count);
-        SetBusy(true, $"0 / {_include.Count}");
-        int code = await RunEngine(args, OnEvent);
-        SetBusy(false, code == 0 ? "Done" : $"Finished with errors (exit code {code})");
-        Append("Enable the output mod and SMPHairAutoBakedOverrides.esp in MO2 (the plugin last, the output mod BELOW your NPC and hair mods), or install the output folder as a mod in Vortex.");
+        finally { _busy = false; UpdateCounts(); }
     }
 
-    private static string Kind(JsonElement ev) => ev.TryGetProperty("Event", out var k) ? k.GetString() ?? "" : "";
+    private BakedItem? Find(string? key) => key != null && _byKey.TryGetValue(key, out var h) ? h : null;
 
-    private BakedItem? Find(string? key) => _include.Concat(_exclude).FirstOrDefault(h => h.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
-
-    private void OnEvent(JsonElement ev)
+    /// <summary>The engine's events: the lists and the log (the status bar is the runner's).</summary>
+    private void OnEvent(string kind, JsonElement ev)
     {
-        switch (Kind(ev))
+        switch (kind)
         {
-            case "phase": _progressText.Text = ev.GetProperty("Text").GetString() ?? ""; break;
-            case "baked-start": _progress.Value = 0; _progress.Maximum = Math.Max(1, ev.GetProperty("Total").GetInt32()); break;
             case "baked-hair":
-                _progressText.Text = $"{ev.GetProperty("Index").GetInt32()} / {ev.GetProperty("Total").GetInt32()}  {ev.GetProperty("Hair").GetString()}";
-                if (Find(ev.GetProperty("Hair").GetString()) is { } h) h.Result = "converting...";
+                if (Find(EngineRunner.Str(ev, "Hair")) is { } h) h.Result = "converting...";
                 break;
             case "baked-result":
-                _progress.Value = ev.GetProperty("Index").GetInt32();
-                if (Find(ev.GetProperty("Hair").GetString()) is { } r)
+                if (Find(EngineRunner.Str(ev, "Hair")) is { } r)
                 {
-                    string status = ev.GetProperty("Status").GetString() ?? "", detail = ev.TryGetProperty("Detail", out var d) ? d.GetString() ?? "" : "";
+                    string status = EngineRunner.Str(ev, "Status") ?? "", detail = EngineRunner.Str(ev, "Detail") ?? "";
                     r.Result = status == "converted" ? "converted, baking..." : $"{status}: {detail}";
                 }
                 break;
-            case "npc-start": _progress.Value = 0; _progress.Maximum = Math.Max(1, ev.GetProperty("Total").GetInt32()); Append($"Baking into {ev.GetProperty("Total").GetInt32()} NPC face(s)."); break;
-            case "npc": _progress.Value = ev.GetProperty("Index").GetInt32(); _progressText.Text = $"NPC {ev.GetProperty("Index").GetInt32()} / {ev.GetProperty("Total").GetInt32()}  {ev.GetProperty("Npc").GetString()}"; break;
+            case "npc-start": Append($"Baking into {EngineRunner.Int(ev, "Total")} NPC face(s)."); break;
             case "cancelled": Append("Cancelled: the hairs converted so far are baked into their faces; the plugin was written for them."); break;
             case "baked-done":
-                Append($"Done: {ev.GetProperty("Converted").GetInt32()} converted, {ev.GetProperty("Skipped").GetInt32()} skipped, {ev.GetProperty("Errors").GetInt32()} errors." +
-                       (ev.TryGetProperty("Report", out var rp) && rp.ValueKind == JsonValueKind.String ? $" Report: {rp.GetString()}" : ""));
+                _done = (EngineRunner.Int(ev, "Converted"), EngineRunner.Int(ev, "Skipped"), EngineRunner.Int(ev, "Errors"));
+                Append($"Done: {_done.Value.Converted} converted, {_done.Value.Skipped} skipped, {_done.Value.Errors} errors." +
+                       (EngineRunner.Str(ev, "Report") is { } rp ? $" Report: {rp}" : ""));
                 break;
         }
     }
 
-    private Task<int> RunEngine(List<string> args, Action<JsonElement>? onEvent)
-    {
-        var psi = new ProcessStartInfo(_engine)
-        {
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
-            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        Append("> smp-hair-tool " + string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a)));
-        var tcs = new TaskCompletionSource<int>();
-        var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        void Line(string? l)
-        {
-            if (l == null) return;
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (l.StartsWith("@@"))
-                {
-                    try { using var doc = JsonDocument.Parse(l[2..]); onEvent?.Invoke(doc.RootElement.Clone()); }
-                    catch (JsonException) { Append(l); }
-                }
-                else if (!System.Text.RegularExpressions.Regex.IsMatch(l, @"^\s*\r?\s*\d+/\d+ NIFs")) Append(l);
-            });
-        }
-        p.OutputDataReceived += (_, e) => Line(e.Data);
-        p.ErrorDataReceived += (_, e) => Line(e.Data);
-        p.Exited += (_, _) => Dispatcher.BeginInvoke(() => { _running = null; tcs.TrySetResult(p.ExitCode); });
-        try
-        {
-            p.Start();
-            _running = p;
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            Append($"Could not start the engine: {ex.Message}");
-            tcs.TrySetResult(-1);
-        }
-        return tcs.Task;
-    }
-
-    private void SetBusy(bool busy, string text)
-    {
-        _scanButton.IsEnabled = !busy;
-        _cancelButton.IsEnabled = busy;
-        _progressText.Text = text;
-        UpdateCounts();
-        if (busy) _convertButton.IsEnabled = false;
-    }
-
-    private void Append(string line)
-    {
-        _log.AppendText(line + Environment.NewLine);
-        _log.ScrollToEnd();
-    }
+    private void Append(string line) => _logBox.Append(line);
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
-        if (_running != null && MessageBox.Show(this, "A job is running. Cancel it and close?", "SMP Hair Auto", MessageBoxButton.YesNo) != MessageBoxResult.Yes) { e.Cancel = true; return; }
-        try { _running?.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+        if (_runner.IsRunning && MessageBox.Show(this, "A job is running. Stop it and close?", "SMP Hair Auto", MessageBoxButton.YesNo) != MessageBoxResult.Yes) { e.Cancel = true; return; }
+        if (!_runner.IsRunning && _busy) { MessageBox.Show(this, "Still reading the scan; close when it has finished.", "SMP Hair Auto"); e.Cancel = true; return; }
+        _runner.Kill();
         _settings.BakedConvertShort = _short.IsChecked == true; _settings.BakedStress = _stress.IsChecked == true; _settings.BakedParallel = _cores.IsChecked == true;
         try { _settings.Save(); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }

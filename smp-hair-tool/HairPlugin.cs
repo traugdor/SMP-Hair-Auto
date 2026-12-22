@@ -40,21 +40,24 @@ internal static class HairPlugin
 
         // Winning version of every HDPT record, keyed by (origin plugin, local form ID).
         var winning = new Dictionary<(string, uint), (EspRecord Rec, EspFile File)>();
-        // Head parts any NPC wears (NPC_ PNAM, keyed like winning): NPC faces are pre-baked (FaceGen), and an extra part added
+        // Head parts any NPC wears (NPC_ PNAM or its race's default hair, keyed like winning): NPC faces are pre-baked (FaceGen), and an extra part added
         // to a head part an NPC wears makes the game build that NPC's head at runtime instead (dark face, hair textures lost).
         var npcWorn = new HashSet<(string, uint)>();
         // NPC and outfit records (winning), to find the outfit an NPC that gets a wig wears: the wig is added to a copy of it.
         var npcRecs = new Dictionary<(string, uint), (EspRecord Rec, EspFile File)>();
         var otfts = new Dictionary<(string, uint), (EspRecord Rec, EspFile File)>();
+        var raceHair = new RaceHair();
         // The base game masters are always loaded, even though plugins.txt does not list them (vanilla hair lives there).
         foreach (var name in Implicit.Concat(order).Distinct(StringComparer.OrdinalIgnoreCase).Where(n => !n.Equals(PluginName, StringComparison.OrdinalIgnoreCase)))
         {
             if (!files.TryGetValue(name, out var pluginPath)) continue;
             EspFile f;
-            try { f = EspFile.Read(pluginPath, "HDPT", "NPC_", "OTFT"); }
+            try { f = EspFile.Read(pluginPath, "HDPT", "NPC_", "OTFT", "RACE"); }
             catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException) { notes.Add($"could not read {name}: {ex.Message}"); continue; }
             foreach (var r in f.Records)
             {
+                raceHair.Read(f, r);
+                if (r.Type == "RACE") continue;
                 if (r.Type == "HDPT") winning[(f.Owner(r.FormId).ToLowerInvariant(), r.FormId & 0xFFFFFF)] = (r, f);
                 else if (r.Type == "OTFT") otfts[(f.Owner(r.FormId).ToLowerInvariant(), r.FormId & 0xFFFFFF)] = (r, f);
                 else
@@ -63,6 +66,19 @@ internal static class HairPlugin
                     foreach (var s in r.Subs.Where(s => s.Type == "PNAM" && s.Data.Length == 4)) npcWorn.Add((f.Owner(s.U32).ToLowerInvariant(), s.U32 & 0xFFFFFF));
                 }
             }
+        }
+
+        // NPCs that list no hair wear their race's default one.
+        var faces = new NpcFaces.FaceFinder(src, outMod);
+        foreach (var (key, (rec, file)) in npcRecs)
+        {
+            var acbs = rec.Subs.FirstOrDefault(s => s.Type == "ACBS");
+            var tplt = rec.Subs.FirstOrDefault(s => s.Type == "TPLT");
+            var rnam = rec.Subs.FirstOrDefault(s => s.Type == "RNAM" && s.Data.Length == 4);
+            bool traits = tplt is { Data.Length: >= 4 } && acbs is { Data.Length: >= 20 } && (BitConverter.ToUInt16(acbs.Data, 18) & 1) != 0 && tplt.U32 != 0;
+            var listed = rec.Subs.Where(s => s.Type == "PNAM" && s.Data.Length == 4).Select(s => (file.Owner(s.U32).ToLowerInvariant(), s.U32 & 0xFFFFFF)).ToList();
+            npcWorn.UnionWith(raceHair.Unlisted(traits, rnam == null ? null : (file.Owner(rnam.U32), rnam.U32 & 0xFFFFFF),
+                acbs is { Data.Length: >= 4 } && (acbs.Data[0] & 1) != 0, listed, file.Owner(rec.FormId), key.Item2, faces));
         }
 
         // Extra parts of a worn head part (a hairline) are worn too: adding colliders to one makes the NPC's head build at runtime as well.
@@ -267,15 +283,14 @@ internal static class HairPlugin
         return r;
     }
 
-    /// <summary>Active plugins in load order (plugins.txt order; '*' marks active).</summary>
+    /// <summary>
+    /// Active plugins in load order (plugins.txt order; '*' marks active): the MO2 profile's plugins.txt, else the game's. Without
+    /// either, every plugin by name, which is not a load order: callers that depend on order check <see cref="ModSource.PluginsTxt"/>.
+    /// </summary>
     public static List<string> LoadOrder(ModSource src)
     {
-        if (src.Profile != null)
-        {
-            string pt = Path.Combine(src.ProfilesDir ?? Path.Combine(Path.GetDirectoryName(src.Root)!, "profiles"), src.Profile, "plugins.txt");
-            if (File.Exists(pt))
-                return File.ReadAllLines(pt).Where(l => l.StartsWith('*')).Select(l => l[1..].Trim()).ToList();
-        }
+        if (src.PluginsTxt is { } pt)
+            return File.ReadAllLines(pt).Where(l => l.StartsWith('*')).Select(l => l[1..].Trim()).ToList();
         return PluginFiles(src).Keys.OrderBy(k => k).ToList();
     }
 
@@ -314,16 +329,17 @@ internal static class HairPlugin
     public static Dictionary<string, string> PluginFiles(ModSource src)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (src.GameData != null && Directory.Exists(src.GameData))
-            foreach (var f in Directory.EnumerateFiles(src.GameData))
-                if (f.EndsWith(".esm", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".esp", StringComparison.OrdinalIgnoreCase) ||
-                    f.EndsWith(".esl", StringComparison.OrdinalIgnoreCase))
-                    map[Path.GetFileName(f)] = f;
-        foreach (var (dir, _) in src.Content())
+        void Add(string dir)
+        {
             foreach (var f in Directory.EnumerateFiles(dir))
                 if (f.EndsWith(".esp", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".esm", StringComparison.OrdinalIgnoreCase) ||
                     f.EndsWith(".esl", StringComparison.OrdinalIgnoreCase))
                     map[Path.GetFileName(f)] = f;
+        }
+        string? data = src.GameData != null && Directory.Exists(src.GameData) ? src.GameData : null;
+        if (data != null) Add(data);
+        foreach (var (dir, _) in src.Content()) Add(dir);
+        if (data != null && src.DataWins) Add(data);
         return map;
     }
 }

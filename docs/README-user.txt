@@ -1,4 +1,4 @@
-SMP Hair Auto 1.4.3
+SMP Hair Auto 1.5.0
 ===================
 
 Adds SMP physics (FSMP / hdtSMP64) to every non-SMP hair you have installed, on your own PC. It reads your mods (never
@@ -31,20 +31,22 @@ Mod Organizer 2
    or profile. Under MO2 the output mod is always <mods>\SMP Hair Auto. You do not need to create it first (an empty mod
    you made in MO2 for it is fine too). If a different mod already uses that name, the window asks, then renames that
    mod to "SMP Hair Auto (old <date>)" and creates a fresh one: nothing is ever deleted or overwritten.
-4. Press "Scan hairs". It reads every hair in the profile's enabled mods, plus vanilla hair in the game's BSA archives.
+4. Press "Scan for new hairs" (the window also loads your last scan when it starts). It reads every hair in the profile's
+   enabled mods, plus vanilla hair in the game's BSA archives.
    - Include (left) holds every hair to convert.
    - Exclude (right) holds hair already SMP from its own mod (locked), hair this tool already converted (move it back to
      re-convert), and hair-like objects that aren't head parts (armor hair).
    - Move hair between the lists with the buttons, a double-click or the right-click menu. Your moves are remembered;
      "Reset to defaults" forgets them.
-5. Press "Convert included". Cancel stops after the current hair and keeps what is done.
+5. Press "Convert included". Cancel: the first click finishes the current hair and stops; click again to stop at once. Either
+   way what is done is kept. (Scan, Rewrite and Revert stop on the first click.)
    - "Use all CPU cores (parallel)": one hair per CPU thread at once (about 2x faster on an 8-core / 16-thread CPU).
      WARNING: the PC can become sluggish or unusable until the conversion finishes. The output is the same either way.
    - "Convert short hairs" (off by default): short hair (under 30 units, rigged strand by strand) is skipped, except
      hairs you moved to Include by hand. Short hairs are a known weak spot: their results may need the weights
      fine-tuned in Outfit Studio.
    - A conversion that crashes or is killed loses nothing that was finished: every hair is written whole or not at all,
-     and the plugin is saved every 25 hairs. Scan and Convert again to do the rest.
+     and the plugin is saved every N hairs (set N next to "Save plugin every"). Scan and Convert again to do the rest.
 6. Back in MO2, refresh (F5). Enable the "SMP Hair Auto" mod (below the hair mods it converted) and tick
    SMP Hair Auto.esp in the Plugins tab.
 7. BodySlide: build the group "SMP Hair Auto - Collisions" for your body preset, into your BodySlide output mod
@@ -78,6 +80,17 @@ Use the Bugs tab and attach: the latest convert-*.json from the reports folder a
 Documents\My Games\Skyrim Special Edition\SKSE\hdtSMP64.log from a session that shows the problem, the body mod and
 version, the BodySlide set and preset you built, the character's sex and race (player or NPC name), the hair's name,
 and a screenshot or video.
+
+Right-click menu
+----------------
+"Convert this hair" converts only the selected hairs. "Revert Converted hair" removes everything the tool made for the
+selected hairs and marks them "Manually reverted". Both run in the background; afterwards press "Rewrite plugin and SPID".
+
+Status bar
+----------
+The bar at the bottom shows what the converter is doing, from the converter itself, once a second, including which hairs it
+is on. If the converter says nothing for more than 8 seconds the bar turns orange and says so. The window stays usable
+while it works. A hair that takes more than 10 minutes is marked as an error and the run moves on.
 
 Inspect and Fix
 ---------------
@@ -139,22 +152,31 @@ NPC wigs (optional)
 Distributor). NPCs whose baked face cannot be patched (they take their face from a template, have no baked face, ...) get
 their own converted hair as a wig armor (slots 31 and 41). SMP Hair Auto_DISTR.ini hands it out through SPID as part of the
 NPC's own outfit, so their clothes stay as they are; an NPC whose outfit cannot be worked out gets no wig. NPCs whose face
-already has SMP get none. NPCs that wear an already-SMP hair on a baked face without SMP get that face patched instead.
+already has SMP get none. NPCs that wear an already-SMP hair on a baked face without SMP get that face patched instead (whenever "Patch NPC faces"
+is on, wigs or not). NPCs with no hair on their record wear their race's default hair, and the face patch uses that.
+NPCs that share a hair with the player or the race presets (Pandorable, Kalilies, Bijin Redux, many vanilla-hair NPCs)
+are still skipped; that is a known limit.
 "Rewrite plugin and SPID" rewrites only SMP Hair Auto.esp and the SPID file from what is already in the output mod.
 
 Baked hairs (experimental)
 --------------------------
 WARNING: THIS FEATURE IS VERY EXPERIMENTAL AND MAY HAVE UNPREDICTABLE RESULTS.
 The "Baked hairs..." button opens a window for NPC hair that is baked into the NPC's face file and has no hair mesh anywhere
-(its head part points at a NIF that is in no mod, no archive and no game folder), so the main scan never finds it.
+(its head part points at a NIF that is in no mod, no archive and no game folder; newer Project Cougar and NITHI do this),
+so the main scan never finds it.
 - Scan for baked hairs: finds those hairs through the NPCs' head parts and baked faces. Include / Exclude lists work as in
   the main window.
-- Convert: cuts each included hair out of its own NPC's face, converts it to SMP, and bakes it back into that face (every
-  NPC gets its own copy), and writes SMPHairAutoBakedOverrides.esp (it overrides the hair head parts to add the colliders).
+- Convert: cuts each included hair out of its own NPC's face into real hair NIFs (hair + HL), converts them to SMP, bakes
+  them back into that face (every NPC gets its own copy), and writes SMPHairAutoBakedOverrides.esp (it points the hair
+  head parts at the new meshes and adds the colliders).
 - Short hairs are skipped unless "Convert short hairs" is ticked or you include the hair by hand.
 - A face that fails the tool's offline check is not written: the NPC keeps the original face and nothing breaks. In the
   log, "errors" means exactly that (the converted hair was rejected), not a broken game.
 - Put the output mod BELOW your NPC and hair mods, and enable SMPHairAutoBakedOverrides.esp last in the load order.
+
+Theme
+-----
+The window has a dark theme and a new icon.
 
 Data folder
 -----------
@@ -170,6 +192,8 @@ Uninstall
 
 Vortex (not tested yet)
 -----------------------
+Without an MO2 profile the tool reads the game's plugins.txt for the load order, so the right NPC record wins. If no
+plugins.txt is found, NPC face patching is skipped with a message.
 Dashboard > Tools > "+" (Add Tool) > Target: SMPHairAuto.exe here. Run it from the dashboard. Choose "Data folder
 (Vortex)" and point it at the game's Data folder. Put the output mod folder OUTSIDE Data, then install that folder as a
 mod in Vortex (for example, zip it and drag the zip into Vortex). Reports from Vortex users are welcome.
@@ -181,6 +205,7 @@ Known issues
   rigged with its main hair's bones (a band: "both parts may need to be converted"); check them in game.
 - Saved characters keep the hair's old extra parts: re-pick the hair in RaceMenu after converting or updating.
 - Vortex is untested.
+- NPC support is best effort and depends on your mods and load order. The main job is SMP hair for the player.
 - Do not upload or share the output mod: it contains converted copies of other authors' hair.
 
 Command line (smp-hair-tool.exe)
