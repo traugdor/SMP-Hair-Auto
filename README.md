@@ -2,7 +2,7 @@
 
 Adds SMP physics (FSMP / hdtSMP64) to every non-SMP hair installed in Skyrim Special Edition, on the user's own PC. It
 reads the installed mods (never changes them) and writes one output mod: rigged hair meshes, their SMP XMLs, a
-head-and-neck collider, a BodySlide body-collider set and a small ESL plugin that attaches the colliders to the hair. Named NPCs
+head-and-neck collider, a BodySlide body-collider set and a small regular (not ESL-flagged) plugin that attaches the colliders to the hair. Named NPCs
 who wear a converted hair get the physics and colliders too: the converter patches their baked FaceGen files into the output mod,
 no Creation Kit needed.
 
@@ -16,6 +16,10 @@ User documentation: [docs/README-user.txt](docs/README-user.txt) (the README shi
   included.
 
 Details, and what to attach when reporting a problem, are in the [user README](docs/README-user.txt).
+
+## 1.5.1
+
+SMP XMLs keep their author's order, with only the hair shapes moved to the end (1.5.0 lost named and trailing defaults, so NPC hair could fall). First-run and update fixes: the window checks that its files are present and the same version before every job, the converter reports a bad option or a missing list file instead of exiting silently, a missing data folder or older settings file is handled, choosing a data folder that already has settings loads them instead of overwriting them, the data folder choice falls back to `%APPDATA%\SMPHairAuto` when the tool's folder cannot be written, and hair lists go through the Windows temp folder. Also fixes the degree sign in the log and the wigs tooltip. See "Updating from an earlier version" in the [user README](docs/README-user.txt).
 
 ## 1.5.0
 

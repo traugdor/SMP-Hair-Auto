@@ -102,12 +102,25 @@ namespace SmpHairTool
 
         public static int Run(string[] args)
         {
+            // The window reads the output as UTF-8; the console's own code page would garble the degree sign and accented hair names.
+            try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch (IOException) { }
             var a = args.ToList();
             string cmd = a.Count > 0 && !a[0].StartsWith("--") ? a[0].ToLowerInvariant() : "scan";
             if (a.Count > 0 && !a[0].StartsWith("--")) a.RemoveAt(0);
             if (cmd is "-h" or "help" || a.Contains("--help") || a.Contains("-h")) { Console.WriteLine(Usage); return 0; }
 
             var o = new Opts();
+            // A bad option, a list file that is missing... is told to the window as an event (after the hello), never as a silent exit:
+            // the window would otherwise only see an engine that "never identified itself".
+            int ArgFail(string message)
+            {
+                Status.Start(a.Contains("--progress"), false, ProgressJson, cmd, args);
+                Console.Error.WriteLine(message);
+                Status.Event(new { Event = "error", Message = message });
+                return 2;
+            }
+            try
+            {
             for (int i = 0; i < a.Count; i++)
             {
                 string s = a[i];
@@ -160,10 +173,15 @@ namespace SmpHairTool
                     case "--always-convert": foreach (var l in File.ReadAllLines(Next()).Select(l => l.Trim()).Where(l => l.Length > 0)) o.Convert.AlwaysConvert.Add(l); break;
                     case "--workers": o.Parallel = true; o.Workers = Math.Max(1, int.Parse(Next())); break;
                     default:
-                        if (s.StartsWith("--")) { Console.Error.WriteLine($"Unknown option {s}\n\n{Usage}"); return 2; }
+                        if (s.StartsWith("--")) return ArgFail($"Unknown option {s}: smp-hair-tool.exe and SMPHairAuto.exe are probably from different releases. Extract the whole archive over the old folder, replacing every file.");
                         o.Positional.Add(s);
                         break;
                 }
+            }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or FormatException or OverflowException or NotSupportedException)
+            {
+                return ArgFail(ex is FormatException or OverflowException ? $"An option has a value that is not a number: {ex.Message}" : ex.Message);
             }
 
             // Events, heartbeat and cancel for the window (only with --progress); the first event tells the window which engine this is.

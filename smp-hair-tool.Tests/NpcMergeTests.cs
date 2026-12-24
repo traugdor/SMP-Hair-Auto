@@ -134,4 +134,23 @@ public class NpcMergeTests
         Assert.False(SmpXmlSystem.ShapesLast(d));
         Assert.True(SmpXmlSystem.ShapesLast(SmpXmlSystem.Normalize(d)));
     }
+
+    [Fact]
+    public void Normalize_KeepsNamedDefaultsLooseConstraintsAndTheTrailingDefaultInOrder()
+    {
+        var d = XDocument.Parse("""
+            <system xmlns="FSMP-Validator">
+              <per-triangle-shape name="collider"/>
+              <bone name="head"/>
+              <bone-default><mass>0.01</mass></bone-default>
+              <bone name="a"/>
+              <bone-default><mass>0</mass></bone-default>
+              <generic-constraint-default name="base"/>
+              <generic-constraint-default name="left" extends="base"/>
+              <generic-constraint bodyA="a" bodyB="head" template="left"/>
+              <per-vertex-shape name="hair"/>
+            </system>
+            """);
+        Assert.True(XNode.DeepEquals(d.Root, SmpXmlSystem.Normalize(d).Root));
+    }
 }

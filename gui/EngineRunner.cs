@@ -73,7 +73,7 @@ public sealed class EngineRunner
     private readonly Stopwatch _clock = new();
     private long _lastRx;                       // Stopwatch timestamp of the last thing the engine wrote
     private bool _hello, _helloWarned, _terminal;
-    private string? _engineVersion, _error;
+    private string? _engineVersion, _error, _lastText;
 
     // ---- what the status bar is built from (touched on the UI thread only)
     private enum Mode { Starting, Phase, Scan, Convert, Npc, Inspect, Revert }
@@ -130,7 +130,7 @@ public sealed class EngineRunner
 
         _onEvent = onEvent; _graceful = gracefulCancel;
         _cancelSent = _cancelAck = _killed = _pumpsDone = _hello = _helloWarned = _terminal = false;
-        _engineVersion = _error = null; _silentWarnedAt = 0;
+        _engineVersion = _error = _lastText = null; _silentWarnedAt = 0;
         _mode = Mode.Starting; _phase = _current = ""; _label = "Converting"; _done = _started = _total = 0; _working = [];
         while (_queue.TryDequeue(out _)) { }
 
@@ -180,7 +180,7 @@ public sealed class EngineRunner
         result.EngineVersion = _engineVersion;
         if (!_killed)
         {
-            if (!_hello) result.Problem = "smp-hair-tool.exe never identified itself: it is probably an older version than this window. Keep both files from the same release.";
+            if (!_hello) result.Problem = $"smp-hair-tool.exe ended (exit code {result.ExitCode}) without identifying itself" + (_lastText != null ? $" - its last message was: {_lastText}" : "") + ". Either it is an older version than this window (keep both files from the same release: extract the whole archive over the old folder, replacing every file) or it could not start the command; the log above has its messages.";
             else if (_engineVersion != _expectedVersion) result.Problem = $"smp-hair-tool.exe is version {_engineVersion}, this window is {_expectedVersion}. Keep both files from the same release.";
         }
         return result;
@@ -287,7 +287,7 @@ public sealed class EngineRunner
 
     private void Handle(Msg m)
     {
-        if (m.Kind == null) { _log(m.Text ?? ""); return; }
+        if (m.Kind == null) { if (!string.IsNullOrWhiteSpace(m.Text)) _lastText = m.Text.Trim(); _log(m.Text ?? ""); return; }
         try
         {
             if (!Take(m.Kind, m.Event)) return;

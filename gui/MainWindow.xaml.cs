@@ -20,7 +20,7 @@ namespace SmpHairAuto;
 /// </summary>
 public partial class MainWindow : Window
 {
-    private readonly Settings _settings = Settings.Load();
+    private Settings _settings = Settings.Load();
     private ObservableCollection<HairItem> _include = [];
     private ObservableCollection<HairItem> _exclude = [];
     private Dictionary<string, HairItem> _byKey = new(StringComparer.OrdinalIgnoreCase);
@@ -52,6 +52,37 @@ public partial class MainWindow : Window
         _searchTimer.Tick += (_, _) => { _searchTimer.Stop(); CollectionViewSource.GetDefaultView(_include).Refresh(); CollectionViewSource.GetDefaultView(_exclude).Refresh(); };
         BindLists();
 
+        foreach (var p in _mo2?.Profiles ?? []) Profile.Items.Add(p);
+        ApplySettings();
+        bool fromMo2 = _mo2?.FromMo2 == true;
+        DetectedText.Text = _mo2 != null
+            ? $"Started from Mod Organizer 2 ({_mo2.BaseDir}). Hair is read from the mods folder (enabled mods of the profile) plus the game's BSA archives; nothing in your mods is changed. Put the output mod folder inside the mods folder and enable it in MO2 (and SMP Hair Auto.esp) after converting."
+            : "Not started from MO2: pick your MO2 mods folder, or a Data folder (Vortex deploys into the game's Data folder).";
+        if (Mo2.DetectError != null) Append($"Note: MO2 could not be detected ({Mo2.DetectError}); pick the folders by hand.");
+        if (fromMo2)
+        {
+            // Everything is detected: one line, and the fields only on "Change..."; the Vortex row does not apply.
+            SummaryPanel.Visibility = Visibility.Visible;
+            FieldsGrid.Visibility = Visibility.Collapsed;
+            DataMode.Visibility = DataDir.Visibility = DataBrowse.Visibility = Visibility.Collapsed;
+            OutputLabel.Visibility = OutputDir.Visibility = OutputBrowse.Visibility = OutputOpen.Visibility = Visibility.Collapsed;
+        }
+        if (!File.Exists(Engine)) Append($"ERROR: {Engine} not found. Keep SMPHairAuto.exe next to smp-hair-tool.exe.");
+        Title = $"SMP Hair Auto {Version}";
+        BannerSub.Text = $"PROCEDURAL SMP PHYSICS FOR SKYRIM HAIR  ·  {Version}";
+        UpdateCounts();
+        ShowDataLocation();
+        Loaded += async (_, _) =>
+        {
+            CheckSetup(startup: true);
+            if (await Task.Run(EngineProblem) is { } problem) { Append("ERROR: " + problem); MessageBox.Show(this, problem, "SMP Hair Auto", MessageBoxButton.OK, MessageBoxImage.Warning); }
+            await LoadLastScanAsync();
+        };
+    }
+
+    /// <summary>Puts the loaded settings into the window's fields.</summary>
+    private void ApplySettings()
+    {
         // Started from MO2, MO2's own folders and selected profile win (the mods folder may have moved since the last run);
         // otherwise the saved settings, then any MO2 instance found on this PC.
         bool fromMo2 = _mo2?.FromMo2 == true;
@@ -59,7 +90,6 @@ public partial class MainWindow : Window
         DataDir.Text = _settings.DataDir is { Length: > 0 } dd ? dd : Mo2.GameDataDir() ?? "";
         DataMode.IsChecked = !fromMo2 && _settings.SourceMode == "data";
         ModsMode.IsChecked = !DataMode.IsChecked == true;
-        foreach (var p in _mo2?.Profiles ?? []) Profile.Items.Add(p);
         Profile.Text = (fromMo2 ? _mo2!.SelectedProfile ?? _settings.Profile : _settings.Profile ?? _mo2?.SelectedProfile) ?? "";
         // A saved output folder whose parent no longer exists (the mods folder moved) falls back to <mods>\SMP Hair Auto.
         string? savedOut = _settings.OutputDir is { Length: > 0 } so && Directory.Exists(Path.GetDirectoryName(so)) ? so : null;
@@ -75,28 +105,12 @@ public partial class MainWindow : Window
         NpcWigs.IsChecked = _settings.NpcWigs;
         CheckpointOn.IsChecked = _settings.Checkpoint;
         CheckpointN.Text = Math.Max(1, _settings.CheckpointEvery).ToString();
-        DetectedText.Text = _mo2 != null
-            ? $"Started from Mod Organizer 2 ({_mo2.BaseDir}). Hair is read from the mods folder (enabled mods of the profile) plus the game's BSA archives; nothing in your mods is changed. Put the output mod folder inside the mods folder and enable it in MO2 (and SMP Hair Auto.esp) after converting."
-            : "Not started from MO2: pick your MO2 mods folder, or a Data folder (Vortex deploys into the game's Data folder).";
-        if (Mo2.DetectError != null) Append($"Note: MO2 could not be detected ({Mo2.DetectError}); pick the folders by hand.");
         if (fromMo2)
         {
-            // Everything is detected: one line, and the fields only on "Change..."; the Vortex row does not apply.
-            SummaryText.Text = $"Using MO2: {ModsDir.Text}, profile {(Profile.Text.Length > 0 ? Profile.Text : "(none)")}  →  output {OutputDir.Text}";
-            SummaryPanel.Visibility = Visibility.Visible;
-            FieldsGrid.Visibility = Visibility.Collapsed;
-            DataMode.Visibility = DataDir.Visibility = DataBrowse.Visibility = Visibility.Collapsed;
-            // The output is always <mods>\SMP Hair Auto under MO2: no output field.
+            // Under MO2 the output is always <mods>\SMP Hair Auto.
             OutputDir.Text = Path.Combine(ModsDir.Text, "SMP Hair Auto");
-            OutputLabel.Visibility = OutputDir.Visibility = OutputBrowse.Visibility = OutputOpen.Visibility = Visibility.Collapsed;
             SummaryText.Text = $"Using MO2: {ModsDir.Text}, profile {(Profile.Text.Length > 0 ? Profile.Text : "(none)")}  →  output {OutputDir.Text}";
         }
-        if (!File.Exists(Engine)) Append($"ERROR: {Engine} not found. Keep SMPHairAuto.exe next to smp-hair-tool.exe.");
-        Title = $"SMP Hair Auto {Version}";
-        BannerSub.Text = $"PROCEDURAL SMP PHYSICS FOR SKYRIM HAIR  ·  {Version}";
-        UpdateCounts();
-        ShowDataLocation();
-        Loaded += async (_, _) => { CheckSetup(startup: true); await LoadLastScanAsync(); };
     }
 
     // ---------------- status bar and buttons ----------------
@@ -272,11 +286,17 @@ public partial class MainWindow : Window
     {
         if (Busy) { MessageBox.Show(this, "Wait for the running job to finish first.", "SMP Hair Auto"); return; }
         if (Pick(DataLocation.Confirmed ? Path.GetDirectoryName(DataLocation.Root!) ?? "" : "") is not { } parent) return;
+        // The baked-hairs window holds the settings and the reports folder of the current place, and saves them when it closes.
+        _baked?.Close();
         _busy = true;
         UpdateButtons();
         try
         {
-            try { _settings.Save(); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            // Not before a folder is confirmed: the fields may still hold defaults, and the chosen folder may have settings of its own.
+            if (DataLocation.Confirmed) SaveSettings();
+            string target = DataLocation.TargetFor(parent);
+            bool existing = !string.Equals(target, DataLocation.Root, StringComparison.OrdinalIgnoreCase)
+                            && Settings.Read(Path.Combine(target, "settings.json")) != null;
             ShowWorking("Moving the data folder (settings, cache, reports and logs)...");
             string? error = await Task.Run(() => DataLocation.MoveTo(parent));
             if (error != null)
@@ -286,11 +306,22 @@ public partial class MainWindow : Window
                 return;
             }
             Append($"Data folder: {DataLocation.Root} (settings, cache, reports and logs were moved there; nothing is left in the old places).");
+            if (existing)
+            {
+                _settings = Settings.Load();
+                ApplySettings();
+                SetLists([], []);
+                Append("That folder already had settings: they are loaded and were not changed.");
+            }
+            else SaveSettings();
+            if (DataLocation.SetAside is { } aside) Append($"Nothing was overwritten: where there were two copies of a file, the one not kept is in {aside}.");
             ShowDataLocation();
             if (_mo2?.FromMo2 == true && !_needLocation) { SummaryPanel.Visibility = Visibility.Visible; FieldsGrid.Visibility = Visibility.Collapsed; }
             ShowFinal("Data folder moved.", true);
         }
         finally { EndJob(); }
+        // The last scan could not be loaded before a folder was confirmed, and a folder with its own settings has its own scan.
+        if (_include.Count + _exclude.Count == 0) await LoadLastScanAsync();
     }
 
     private DateTime? _convertStarted;
@@ -503,7 +534,7 @@ public partial class MainWindow : Window
             if (ModsMode.IsChecked == true) OutputDir.Text = Path.Combine(ModsDir.Text, "SMP Hair Auto");
             string outMod = OutputDir.Text.Trim();
             Directory.CreateDirectory(ReportsDir);
-            string list = Path.Combine(ReportsDir, "gui-revert-list.txt");
+            string list = ListFiles.PathFor("gui-revert-list.txt");
             File.WriteAllLines(list, picked.Select(h => h.Key));
             var args = new List<string> { "revert", "--list", list, "--progress" };
             args.AddRange(SourceArgs());
@@ -548,6 +579,7 @@ public partial class MainWindow : Window
                 MessageBox.Show(this, $"{done.Count} converted hair(s) reverted.\n\nSMP Hair Auto.esp and the SPID file still list them, and patched NPC faces still use them. " +
                                       "Click \"Rewrite plugin and SPID\" to rebuild the plugin and the SPID file without them.", "SMP Hair Auto", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Fail(ex); }
         finally { EndJob(); }
     }
 
@@ -601,14 +633,34 @@ public partial class MainWindow : Window
         return a;
     }
 
+    /// <summary>
+    /// The files smp-hair-tool.exe needs are next to this exe and are of this release (an archive extracted over an older copy, or only partly,
+    /// leaves the old engine behind and its options no longer match). Reads the files only; the engine is not started. Null when all is well.
+    /// </summary>
+    private static string? EngineProblem()
+    {
+        try
+        {
+            const string fix = " Extract the whole archive again into one folder, replacing every file (not only SMPHairAuto.exe).";
+            string dir = AppContext.BaseDirectory;
+            foreach (var name in new[] { "smp-hair-tool.exe", "smp-hair-tool.dll", "nifly.dll", "niflycpp.dll" })
+                if (!File.Exists(Path.Combine(dir, name))) return $"{name} is missing next to SMPHairAuto.exe.{fix}";
+            string? engine = FileVersionInfo.GetVersionInfo(Path.Combine(dir, "smp-hair-tool.dll")).ProductVersion?.Split('+')[0];
+            if (!string.IsNullOrEmpty(engine) && !engine.Equals(Version, StringComparison.OrdinalIgnoreCase))
+                return $"smp-hair-tool.exe is version {engine} but this window is {Version}; they must be from the same release.{fix}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return null;
+    }
+
     /// <summary>Checks the folders (on a worker thread: a folder on a disconnected network drive would freeze the window) and saves the settings.</summary>
     private async Task<bool> ValidateAsync()
     {
         string src = DataMode.IsChecked == true ? DataDir.Text : ModsDir.Text;
-        var (srcOk, engineOk) = await Task.Run(() => (Directory.Exists(src), File.Exists(Engine)));
+        var (srcOk, engineProblem) = await Task.Run(() => (Directory.Exists(src), EngineProblem()));
         if (!srcOk) { MessageBox.Show(this, $"Folder not found: {src}", "SMP Hair Auto"); return false; }
         if (string.IsNullOrWhiteSpace(OutputDir.Text)) { MessageBox.Show(this, "Pick an output mod folder.", "SMP Hair Auto"); return false; }
-        if (!engineOk) { MessageBox.Show(this, $"{Engine} is missing.", "SMP Hair Auto"); return false; }
+        if (engineProblem != null) { Append("ERROR: " + engineProblem); MessageBox.Show(this, engineProblem, "SMP Hair Auto", MessageBoxButton.OK, MessageBoxImage.Warning); return false; }
         SaveSettings();
         return true;
     }
@@ -654,6 +706,7 @@ public partial class MainWindow : Window
             await FillAsync(scan ?? new(), quiet: false);
             ShowFinal($"Scan done: {_include.Count + _exclude.Count} hairs ({_include.Count} to convert, {_exclude.Count} left alone).", true);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Fail(ex); }
         finally { EndJob(); }
     }
 
@@ -810,7 +863,7 @@ public partial class MainWindow : Window
                 }
             }
             Directory.CreateDirectory(ReportsDir);
-            string list = Path.Combine(ReportsDir, "gui-convert-list.txt");
+            string list = ListFiles.PathFor("gui-convert-list.txt");
             var items = _include.ToList();
             File.WriteAllLines(list, items.Select(h => h.Key));
             foreach (var h in items) h.Result = "queued";
@@ -824,7 +877,7 @@ public partial class MainWindow : Window
             if (ConvertShort.IsChecked != true)
             {
                 // Short hair is skipped, except hairs moved to Include by hand.
-                string always = Path.Combine(ReportsDir, "gui-always-convert.txt");
+                string always = ListFiles.PathFor("gui-always-convert.txt");
                 File.WriteAllLines(always, _settings.Manual.Where(kv => kv.Value).Select(kv => kv.Key));
                 args.Add("--no-short-hair"); args.Add("--always-convert"); args.Add(always);
                 Append("Short hairs are skipped (tick \"Convert short hairs\" to convert them); hairs you moved to Include by hand are converted.");
@@ -854,6 +907,7 @@ public partial class MainWindow : Window
             CheckSetup(startup: false);
             await CheckOutputAsync();
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Fail(ex); }
         finally { EndJob(); }
     }
 
@@ -886,6 +940,7 @@ public partial class MainWindow : Window
             ShowFinal(final, res.ExitCode == 0 && res.Finished);
             Append(final);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Fail(ex); }
         finally { EndJob(); }
     }
 
@@ -912,7 +967,7 @@ public partial class MainWindow : Window
                 if (await Task.Run(() => ForeignOutput(outDir))) { MessageBox.Show(this, $"The mod folder {OutputDir.Text} holds another mod. Use Convert included first (it offers to rename that mod aside).", "SMP Hair Auto"); return; }
             }
             Directory.CreateDirectory(ReportsDir);
-            string list = Path.Combine(ReportsDir, "gui-convert-this-list.txt");
+            string list = ListFiles.PathFor("gui-convert-this-list.txt");
             File.WriteAllLines(list, picked.Select(h => h.Key));
             foreach (var h in picked) h.Result = "queued";
             var args = new List<string> { "convert", "--list", list, "--progress", "--stdin-cancel", "--overwrite", "--no-plugin" };
@@ -924,7 +979,7 @@ public partial class MainWindow : Window
             if (ConvertShort.IsChecked != true)
             {
                 // Short hair is skipped in a normal run; these hairs were asked for by hand, so they convert like the ones moved to Include.
-                string always = Path.Combine(ReportsDir, "gui-always-convert.txt");
+                string always = ListFiles.PathFor("gui-always-convert.txt");
                 File.WriteAllLines(always, _settings.Manual.Where(kv => kv.Value).Select(kv => kv.Key).Concat(picked.Select(h => h.Key)));
                 args.Add("--no-short-hair"); args.Add("--always-convert"); args.Add(always);
             }
@@ -947,6 +1002,7 @@ public partial class MainWindow : Window
             MessageBox.Show(this, $"{done.Count} hair(s) converted.\n\nSMP Hair Auto.esp and the SPID file have not been rebuilt: click \"Rewrite plugin and SPID\" to rebuild them.",
                 "SMP Hair Auto", MessageBoxButton.OK, MessageBoxImage.Information);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Fail(ex); }
         finally { EndJob(); }
     }
 
@@ -973,6 +1029,7 @@ public partial class MainWindow : Window
             }, Engine, ReportsDir) { Owner = this };
             _baked.Show();
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Fail(ex); }
         finally { _busy = false; }
     }
 
@@ -1024,6 +1081,7 @@ public partial class MainWindow : Window
                 }
             }
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Fail(ex); }
         finally { EndJob(); }
     }
 
@@ -1070,6 +1128,15 @@ public partial class MainWindow : Window
     /// <summary>The number typed next to "Save plugin every ... hairs" (25 when it is empty or not a positive whole number).</summary>
     private int CheckpointCount() => int.TryParse(CheckpointN.Text.Trim(), out int n) && n > 0 ? n : 25;
 
+    /// <summary>A file or folder the job needed could not be written or read (the data folder is read-only, a drive is gone...): said plainly instead of an error dialog.</summary>
+    private void Fail(Exception ex)
+    {
+        string msg = $"A file or folder could not be used: {ex.Message}. If it is in the data folder ({DataLocation.Display}), pick another with Change... then Change... next to \"Data folder\".";
+        Append("ERROR: " + msg);
+        ShowFinal(msg, false);
+        MessageBox.Show(this, msg, "SMP Hair Auto", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
     private void Append(string line) => _log.Append(line);
 
     private void SaveSettings()
@@ -1112,4 +1179,27 @@ public partial class MainWindow : Window
 internal static class HairItemExtensions
 {
     public static void SetResult(this HairItem h, string r) => h.Result = r;
+}
+
+/// <summary>
+/// The lists of hairs the window hands to smp-hair-tool.exe. They are kept in the Windows temporary folder, not in the data folder: the engine
+/// runs outside Mod Organizer 2's virtual file system (it is on the executables blacklist), and a file this window writes inside a folder
+/// that MO2 makes virtual would be redirected where the engine cannot see it. The temporary folder is never virtual. If it cannot be used
+/// the reports folder is the fallback.
+/// </summary>
+internal static class ListFiles
+{
+    public static string PathFor(string name)
+    {
+        try
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "SMPHairAuto");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, $"{Environment.ProcessId}-{name}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return Path.Combine(DataLocation.Reports, name);
+        }
+    }
 }

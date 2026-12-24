@@ -1,12 +1,25 @@
-SMP Hair Auto 1.5.0
+SMP Hair Auto 1.5.1
 ===================
 
 Adds SMP physics (FSMP / hdtSMP64) to every non-SMP hair you have installed, on your own PC. It reads your mods (never
 changes them) and writes one output mod: converted hair meshes, their physics XMLs, a head-and-neck collider, the body
-collider set for BodySlide and a small ESL plugin (SMP Hair Auto.esp) that attaches the colliders to the hair.
+collider set for BodySlide and a small regular (not ESL-flagged) plugin, SMP Hair Auto.esp, that attaches the colliders to
+the hair.
 
 SMPHairAuto.exe is the window. It drives smp-hair-tool.exe, which does the scanning, converting and inspecting.
 Keep everything in this folder together. Nothing else needs installing: the .NET runtime is included.
+
+Updating from an earlier version
+--------------------------------
+Do not mix files from two versions: the window refuses to run if smp-hair-tool.exe and the window do not match.
+SMPHairAuto.config.json, next to the exe, remembers where your data folder is. Keeping it saves you picking the folder again:
+- delete everything in the old tool folder EXCEPT SMPHairAuto.config.json, then extract the new version there; or
+- extract to a new, empty folder, copy SMPHairAuto.config.json into it, and point your MO2 or Vortex entry at the new
+  SMPHairAuto.exe.
+Without that file the tool asks for the data folder again. Pick the same one as before: its settings, Include / Exclude
+moves and last scan are loaded, not overwritten.
+After updating from 1.5.0: Patched NPC faces need to be made again: press Convert included once with Patch NPC faces on. If the Include list is empty, move one converted hair into it first.
+Your data folder and your output mod are not part of the tool folder and stay as they are.
 
 Requirements
 ------------
@@ -49,8 +62,9 @@ Mod Organizer 2
      and the plugin is saved every N hairs (set N next to "Save plugin every"). Scan and Convert again to do the rest.
 6. Back in MO2, refresh (F5). Enable the "SMP Hair Auto" mod (below the hair mods it converted) and tick
    SMP Hair Auto.esp in the Plugins tab.
-7. BodySlide: build the group "SMP Hair Auto - Collisions" for your body preset, into your BodySlide output mod
-   (CBBE/3BA, BHUNP or TBD for female hair; HIMBO for male hair, see below). Then run Convert again so it uses your build.
+7. BodySlide: build the group that matches your body, into your BodySlide output mod: "SMP Hair Auto - Collisions (CBBE)"
+   (CBBE / 3BA), "... (BHUNP)" or "... (TBD)" for female hair, "... (HIMBO)" for male hair (see below). Then run Convert
+   again so it uses your build.
 8. In game, re-pick the hair in RaceMenu (or use a new character): saved characters keep the extra parts their hair had.
 9. Optional: press "Inspect and Fix" (see below).
 
@@ -134,8 +148,9 @@ MO2 setup traps (and what the tool does about them)
 Crash or error?
 ---------------
 Nothing should ever close silently: the window shows a dialog, and both the window and smp-hair-tool.exe write the full
-details to %LOCALAPPDATA%\SMPHairAuto\logs\crash-*.txt. Please attach that file (and the latest convert-*.json from
-%LOCALAPPDATA%\SMPHairAuto\reports) when reporting a problem.
+details to crash-*.txt in the logs folder of your data folder (before a data folder is chosen:
+%LOCALAPPDATA%\SMPHairAuto\logs). Please attach that file (and the latest convert-*.json from the reports folder) when
+reporting a problem.
 - A custom head mesh (creature or SMP heads) with bones the skeleton lacks (MouthL, ...) no longer stops the conversion:
   the head collider ignores those bones, falls back to a simpler shape if it must, and the log says so.
 - A single hair that cannot be converted is reported in the list and the report; the run goes on with the others.
@@ -180,8 +195,13 @@ The window has a dark theme and a new icon.
 
 Data folder
 -----------
+Pick either the folder that holds your SMPHairAuto folder or the SMPHairAuto folder itself. If the chosen folder already
+has settings, they are loaded and the ones you were using are not written over them. Nothing is overwritten: a second
+copy of a settings file, report or log goes to "replaced" inside the data folder.
 Settings, reports, logs and the BSA hair cache are kept in a folder you choose (the first run asks for it; "Change..." moves
-everything across and leaves nothing behind in the old place). Nothing is written to AppData or LocalAppData once chosen.
+everything across and leaves nothing behind in the old place). Once chosen, nothing else is kept in AppData or LocalAppData, with one exception: if the tool's own folder cannot be
+written (Program Files, a read-only folder), SMPHairAuto.config.json is saved in %APPDATA%\SMPHairAuto instead. The
+temporary hair lists handed to smp-hair-tool.exe go in the Windows temp folder.
 
 Uninstall
 ---------

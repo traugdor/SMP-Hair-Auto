@@ -62,25 +62,34 @@ public sealed class Settings
 
     public static string FilePath => DataLocation.SettingsFile;
 
-    public static Settings Load()
+    public static Settings Load() => Read(FilePath) ?? new();
+
+    /// <summary>The settings in this file, or null when there is no file or it cannot be read.</summary>
+    public static Settings? Read(string file)
     {
         try
         {
-            if (File.Exists(FilePath))
+            if (File.Exists(file) && JsonSerializer.Deserialize<Settings>(File.ReadAllText(file)) is { } s)
             {
-                var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
+                // A settings file from an older version, or one edited by hand, may lack a field or hold null: every collection is rebuilt.
                 s.Reverted = new(s.Reverted ?? [], StringComparer.OrdinalIgnoreCase);
+                s.Manual = new(s.Manual ?? [], StringComparer.OrdinalIgnoreCase);
+                s.BakedManual = new(s.BakedManual ?? [], StringComparer.OrdinalIgnoreCase);
+                if (s.CheckpointEvery < 1) s.CheckpointEvery = 25;
                 return s;
             }
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
-        return new();
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }
+        return null;
     }
 
     public void Save()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+        // Written to a temporary file first, so a crash or a full disk in the middle never leaves a half-written settings file.
+        string tmp = FilePath + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(tmp, FilePath, overwrite: true);
     }
 }
 

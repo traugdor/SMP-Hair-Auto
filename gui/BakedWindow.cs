@@ -342,6 +342,12 @@ public sealed class BakedWindow : Window
             Append(done);
             ShowFinal(done, true);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            string msg = $"A file or folder could not be used: {ex.Message}. If it is in the data folder, pick another one in the main window (Change..., then Change... next to Data folder).";
+            Append("ERROR: " + msg);
+            ShowFinal(msg, false);
+        }
         finally { _busy = false; UpdateCounts(); }
     }
 
@@ -353,7 +359,7 @@ public sealed class BakedWindow : Window
         try
         {
             Directory.CreateDirectory(_reports);
-            string list = Path.Combine(_reports, "gui-baked-list.txt");
+            string list = ListFiles.PathFor("gui-baked-list.txt");
             var items = _include.ToList();
             File.WriteAllLines(list, items.Select(h => h.Key));
             foreach (var h in items) h.Result = "queued";
@@ -362,7 +368,7 @@ public sealed class BakedWindow : Window
             args.AddRange(_convertArgs());
             if (_short.IsChecked != true)
             {
-                string always = Path.Combine(_reports, "gui-baked-always-convert.txt");
+                string always = ListFiles.PathFor("gui-baked-always-convert.txt");
                 File.WriteAllLines(always, _settings.BakedManual.Where(kv => kv.Value).Select(kv => kv.Key));
                 args.Add("--no-short-hair"); args.Add("--always-convert"); args.Add(always);
                 Append("Short hairs are skipped (tick \"Convert short hairs\" to convert them); hairs you moved to Include by hand are converted.");
@@ -388,6 +394,12 @@ public sealed class BakedWindow : Window
             ShowFinal(final, res.ExitCode == 0 && res.Finished && !res.Cancelled && unresolved == 0);
             Append(final);
             Append("Enable the output mod and SMPHairAutoBakedOverrides.esp in MO2 (the plugin last, the output mod BELOW your NPC and hair mods), or install the output folder as a mod in Vortex.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            string msg = $"A file or folder could not be used: {ex.Message}. If it is in the data folder, pick another one in the main window (Change..., then Change... next to Data folder).";
+            Append("ERROR: " + msg);
+            ShowFinal(msg, false);
         }
         finally { _busy = false; UpdateCounts(); }
     }

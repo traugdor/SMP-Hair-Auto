@@ -278,13 +278,11 @@ internal static class NpcFacePatcher
     }
 
     /// <summary>
-    /// Merges the XML of a second part (e.g. the hairline) into the first, through <see cref="SmpXmlSystem"/>: the files are read
-    /// into a model and written back by one writer, so the order is a guarantee and not a hope. Every bone and constraint comes
-    /// before every per-vertex-shape (FSMP creates a bone a shape skins to when it reads the shape, bare, and skips the real
-    /// declaration later); anchors (bones with no default, mass 0) come before every bone-default; each bone keeps the
-    /// bone-default it was read under, and each group its constraint default. The first declaration of a bone, shape or
-    /// constraint wins, so the same XML reached through several shapes adds nothing twice. Only anchors this really places are
-    /// reported in <paramref name="placedAnchors"/>, which the caller checks.
+    /// Merges the XML of a second part (e.g. the hairline) into the first, through <see cref="SmpXmlSystem"/>: each file keeps its own
+    /// order, the second follows the first and every shape comes last. The second part's anchors (bones with no default, mass 0) go
+    /// above the first part's bone-defaults. The first declaration of a bone, shape or constraint wins, so the same XML reached through
+    /// several shapes adds nothing twice. Only anchors this really places are reported in <paramref name="placedAnchors"/>, which the
+    /// caller checks.
     /// </summary>
     internal static XDocument Merge(XDocument a, XDocument b, List<string>? placedAnchors = null)
     {
@@ -299,21 +297,22 @@ internal static class NpcFacePatcher
         var res = new List<string>();
         foreach (var e in doc.Root!.Elements())
         {
-            if (e.Name == "bone-default") break;
-            if (e.Name == "bone") res.Add((string)e.Attribute("name")!);
+            if (e.Name.LocalName == "bone-default") break;
+            if (e.Name.LocalName == "bone") res.Add((string)e.Attribute("name")!);
         }
         return res;
     }
 
-    /// <summary>True when none of the given anchor bones is declared after the merged document's first bone-default.</summary>
+    /// <summary>True when none of the given anchor bones is first declared after the merged document's first bone-default.</summary>
     internal static bool AnchorsBeforeDefault(XDocument merged, IEnumerable<string> anchorNames)
     {
         var set = anchorNames.ToHashSet();
         bool seenDefault = false;
+        var declared = new HashSet<string>();     // FSMP skips a second declaration, so only the first one counts
         foreach (var e in merged.Root!.Elements())
         {
-            if (e.Name == "bone-default") seenDefault = true;
-            else if (seenDefault && e.Name == "bone" && set.Contains((string)e.Attribute("name")!)) return false;
+            if (e.Name.LocalName == "bone-default") seenDefault = true;
+            else if (e.Name.LocalName == "bone" && (string?)e.Attribute("name") is { } bone && declared.Add(bone) && seenDefault && set.Contains(bone)) return false;
         }
         return true;
     }
